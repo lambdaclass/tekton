@@ -252,6 +252,7 @@ After making changes to the codebase, use `deploy.sh` to update the server. It p
 
 - **Per-server changes go in `/etc/nixos/host.nix`** on that server, never in `configuration.nix`: the next `deploy.sh nix` overwrites `configuration.nix`. Changes for every server go in `server-config/configuration.nix` and ship with `deploy.sh nix`.
 - **Never scp `agent-config.nix` directly**: it still has placeholder values, and the deploy script skips it.
+- **Server metrics (Prometheus + node_exporter) are in `configuration.nix`**, so `deploy.sh nix` rolls them out to every server. Both listen on `127.0.0.1` only. The dashboard's Server page reads from `PROMETHEUS_URL` (default `http://127.0.0.1:9090`).
 - First Rust build on a fresh server takes a while (downloading crates). Subsequent builds are fast.
 
 ### Migrating from a PAT
@@ -633,6 +634,7 @@ If a switch already happened, `nixos-rebuild switch --rollback` on the server go
 | Webhook not receiving events | `systemctl status preview-webhook` and check GitHub webhook deliveries. |
 | Preview returns 502 | App is still building. Check `preview logs <slug> --follow`. Some builds (e.g. Elixir) take 10-15 minutes. |
 | Container fails to start | `journalctl -u container@<name>` on host. |
+| Server page says Prometheus is not reachable | `systemctl status prometheus prometheus-node-exporter`. Check `curl -s localhost:9090/-/ready` on the host. |
 
 ### Authentication issues
 
