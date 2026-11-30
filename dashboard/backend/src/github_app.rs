@@ -123,7 +123,7 @@ impl GitHubApp {
     /// An installation token for `repo` ("owner/name") with `access`, good for at least
     /// [`MIN_TTL`]. Tokens are cached per repo and access.
     pub async fn token(&self, repo: &str, access: Access) -> Result<String, AppError> {
-        let (owner, name) = split_repo(repo)
+        let (owner, name) = crate::auth::split_repo(repo)
             .ok_or_else(|| AppError::BadRequest(format!("Invalid repository '{repo}'")))?;
 
         let account = self.account().await?;
@@ -156,6 +156,27 @@ impl GitHubApp {
         let token = minted.token.clone();
         *cached = Some(minted);
         Ok(token)
+    }
+
+    /// Drops `token` from the cache, for when GitHub rejects it before it expires (the
+    /// installation was suspended, or its access changed). The next call mints a new one.
+    pub async fn forget(&self, repo: &str, access: Access, token: &str) {
+        let Some((_, name)) = crate::auth::split_repo(repo) else {
+            return;
+        };
+        let slot = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&access.cache_key(name))
+            .cloned();
+        if let Some(slot) = slot {
+            let mut cached = slot.lock().await;
+            // Not a newer token another caller minted meanwhile
+            if cached.as_ref().is_some_and(|c| c.token == token) {
+                *cached = None;
+            }
+        }
     }
 
     async fn account(&self) -> Result<String, AppError> {
@@ -246,17 +267,6 @@ impl GitHubApp {
             self.app_id
         ))
     }
-}
-
-fn split_repo(repo: &str) -> Option<(&str, &str)> {
-    let part_ok = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('.')
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    repo.split_once('/')
-        .filter(|(owner, name)| part_ok(owner) && part_ok(name))
 }
 
 /// The JSON body of a successful response, or an error with GitHub's `message`.
@@ -402,6 +412,23 @@ mod tests {
         assert_eq!(mock.mints.load(Ordering::SeqCst), 3);
         // The installation's account is looked up once.
         assert_eq!(mock.lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_token_is_minted_again() {
+        let mock = Mock::default();
+        let app = start(mock.clone()).await;
+
+        let a = app.token("testorg/widgets", Access::PUSH).await.unwrap();
+        // Only the token that was rejected is dropped
+        app.forget("testorg/widgets", Access::PUSH, "some-other-token")
+            .await;
+        app.token("testorg/widgets", Access::PUSH).await.unwrap();
+        assert_eq!(mock.mints.load(Ordering::SeqCst), 1);
+
+        app.forget("testorg/widgets", Access::PUSH, &a).await;
+        app.token("testorg/widgets", Access::PUSH).await.unwrap();
+        assert_eq!(mock.mints.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

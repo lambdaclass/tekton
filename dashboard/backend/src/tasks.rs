@@ -85,15 +85,66 @@ async fn get_git_identity(db: &PgPool, github_login: &str) -> Result<GitIdentity
     })
 }
 
-/// A GitHub App token for the pipeline's repo.
-async fn app_token(ctx: &PipelineCtx<'_>, access: Access) -> Result<String, AppError> {
-    ctx.config.github_app()?.token(ctx.repo, access).await
+/// Runs `op` with a GitHub App token for `repo`. Tokens are cached, and a cached one can stop
+/// working before it expires (the installation was suspended, or its access changed), so if
+/// GitHub rejects it, `op` runs once more with a new one.
+async fn with_app_token<T, Fut>(
+    config: &Config,
+    repo: &str,
+    access: Access,
+    op: impl Fn(String) -> Fut,
+) -> Result<T, AppError>
+where
+    Fut: std::future::Future<Output = Result<T, AppError>>,
+{
+    let app = config.github_app()?;
+    let token = app.token(repo, access).await?;
+    match op(token.clone()).await {
+        Err(e) if token_rejected(&e) => {
+            tracing::warn!("GitHub rejected the App token for {repo}, minting a new one: {e}");
+            app.forget(repo, access, &token).await;
+            op(app.token(repo, access).await?).await
+        }
+        result => result,
+    }
+}
+
+/// Whether `e` is GitHub refusing the token itself: a 401 from the API, or git's wording
+/// for one on a fetch.
+fn token_rejected(e: &AppError) -> bool {
+    let AppError::Internal(message) = e else {
+        return false;
+    };
+    [
+        "401 Unauthorized",
+        "Bad credentials",
+        "Authentication failed",
+    ]
+    .iter()
+    .any(|sign| message.contains(sign))
+}
+
+/// Fails unless the GitHub App can reach `repo`, so a task that could never fetch or push
+/// is refused before it gets a container. Skipped where no App is configured (local
+/// development and e2e tests).
+async fn require_app_access(config: &Config, repo: &str) -> Result<(), AppError> {
+    let Some(app) = config.github_app.as_deref() else {
+        return Ok(());
+    };
+    match app.token(repo, Access::PUSH).await {
+        Ok(_) => Ok(()),
+        Err(AppError::Internal(e)) => Err(AppError::BadRequest(format!(
+            "Tekton's GitHub App can't access '{repo}'. Check that it is installed on that \
+             repository. ({e})"
+        ))),
+        Err(e) => Err(e),
+    }
 }
 
 /// Fails unless `login`'s own GitHub account can push to `repo`. The App pushes for every
 /// task, so this is what keeps a member from changing a repo GitHub wouldn't let them. Run
-/// on create and reopen, and again before each push of a dashboard task, so losing write
-/// access on GitHub also stops follow-ups.
+/// on create, reopen and every follow-up (for its sender), and again before each push of a
+/// dashboard task, so losing write access on GitHub also stops follow-ups.
 async fn require_push_access(
     config: &Config,
     db: &PgPool,
@@ -102,6 +153,28 @@ async fn require_push_access(
 ) -> Result<(), AppError> {
     let token = auth::load_github_token(db, &config.secrets_encryption_key, login).await?;
     auth::require_github_access(&config.github_api_url, &token, repo, auth::RepoAccess::Push).await
+}
+
+/// [`require_push_access`] for the pipeline, where failing means a failed task with
+/// finished work left unpushed: a check that couldn't be made (GitHub timing out or
+/// erroring) is tried again. A clear "no" isn't.
+async fn require_push_access_retrying(
+    config: &Config,
+    db: &PgPool,
+    login: &str,
+    repo: &str,
+) -> Result<(), AppError> {
+    const DELAYS_SECS: [u64; 2] = [2, 5];
+    for delay in DELAYS_SECS {
+        match require_push_access(config, db, login, repo).await {
+            Err(AppError::Internal(e)) => {
+                tracing::warn!("Push access check for {login} on {repo} failed, retrying: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+            result => return result,
+        }
+    }
+    require_push_access(config, db, login, repo).await
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -521,6 +594,7 @@ pub async fn create_task(
     )
     .await?;
     require_push_access(&state.config, &state.db, &user.0.sub, &req.repo).await?;
+    require_app_access(&state.config, &req.repo).await?;
 
     // Check budget limits before creating the task
     crate::cost::check_budget(&state.db, &user.0.sub, &state.config.github_org).await?;
@@ -785,12 +859,10 @@ async fn run_task_pipeline(
 
     // Step 2a: Push the empty branch to GitHub, then start the preview on it.
     // The branch has the same commit as base_branch — no code changes yet.
-    create_github_branch(
-        &app_token(ctx, Access::PUSH).await?,
-        repo,
-        &branch_name,
-        &base_sha,
-    )
+    let (branch, sha) = (&branch_name, &base_sha);
+    with_app_token(config, repo, Access::PUSH, |token| async move {
+        create_github_branch(&token, repo, branch, sha).await
+    })
     .await?;
     log_and_send(
         db,
@@ -2045,13 +2117,7 @@ async fn intake_origin(db: &PgPool, task_id: &str) -> Result<Option<IntakeOrigin
 /// Whether the task came from an intake source rather than a person. Nobody is around to
 /// click Create PR on these, so their PR is opened automatically.
 async fn is_intake_task(db: &PgPool, task_id: &str) -> Result<bool, AppError> {
-    let source_type =
-        sqlx::query_scalar::<_, Option<String>>("SELECT source_type FROM tasks WHERE id = $1")
-            .bind(task_id)
-            .fetch_optional(db)
-            .await?
-            .flatten();
-    Ok(is_intake_source_type(source_type.as_deref()))
+    Ok(intake_origin(db, task_id).await?.is_some())
 }
 
 fn is_intake_source_type(source_type: Option<&str>) -> bool {
@@ -2093,8 +2159,10 @@ async fn seed_agent_repo(
         shq(&git_id.email)
     );
     shell::agent_exec(agent_name, &init_cmd, tx.clone()).await?;
-    let token = app_token(ctx, Access::READ).await?;
-    mirror::sync_to_agent(config, repo, &token, agent_name, branches).await
+    with_app_token(config, repo, Access::READ, |token| async move {
+        mirror::sync_to_agent(config, repo, &token, agent_name, branches).await
+    })
+    .await
 }
 
 /// Sync the agent's local repo to match the remote branch after an API push.
@@ -2103,8 +2171,11 @@ async fn sync_agent_to_remote(
     agent_name: &str,
     branch_name: &str,
 ) -> Result<(), AppError> {
-    let token = app_token(ctx, Access::READ).await?;
-    mirror::sync_to_agent(ctx.config, ctx.repo, &token, agent_name, &[branch_name]).await?;
+    let (config, repo) = (ctx.config, ctx.repo);
+    with_app_token(config, repo, Access::READ, |token| async move {
+        mirror::sync_to_agent(config, repo, &token, agent_name, &[branch_name]).await
+    })
+    .await?;
     let cmd = format!(
         "cd /home/agent/repo && git reset -q --hard {}",
         shq(&format!("origin/{branch_name}"))
@@ -2120,10 +2191,12 @@ async fn fetch_remote_branch(
     agent_name: &str,
     branch_name: &str,
 ) -> Result<Option<String>, AppError> {
-    let token = app_token(ctx, Access::READ).await?;
-    mirror::sync_branch_if_exists(ctx.config, ctx.repo, &token, agent_name, branch_name)
-        .await
-        .inspect_err(|e| tracing::error!("Could not fetch {branch_name} for {agent_name}: {e}"))
+    let (config, repo) = (ctx.config, ctx.repo);
+    with_app_token(config, repo, Access::READ, |token| async move {
+        mirror::sync_branch_if_exists(config, repo, &token, agent_name, branch_name).await
+    })
+    .await
+    .inspect_err(|e| tracing::error!("Could not fetch {branch_name} for {agent_name}: {e}"))
 }
 
 /// Rebase the agent's local branch onto `remote_head` unless it already contains it, and
@@ -2213,7 +2286,7 @@ async fn push_and_preview(
     // anyone's GitHub access (#181 item 0.6 guards their run_as_user).
     let origin = intake_origin(db, task_id).await?;
     if origin.is_none() {
-        require_push_access(ctx.config, db, &git_id.login, repo).await?;
+        require_push_access_retrying(ctx.config, db, &git_id.login, repo).await?;
     }
     let trailers = match &origin {
         None => commit_trailers(Some(git_id), None, task_id),
@@ -2251,12 +2324,10 @@ async fn push_and_preview(
         .trim()
         .to_string();
 
-        create_github_branch(
-            &app_token(ctx, Access::PUSH).await?,
-            repo,
-            branch_name,
-            &base_sha,
-        )
+        let sha = &base_sha;
+        with_app_token(ctx.config, repo, Access::PUSH, |token| async move {
+            create_github_branch(&token, repo, branch_name, sha).await
+        })
         .await?;
         log_and_send(
             db,
@@ -2287,15 +2358,20 @@ async fn push_and_preview(
         .unwrap_or_else(|_| format!("Claude: {}", &task_id[..6]));
 
     // Create verified commit via GitHub GraphQL API
-    let oid = github_create_commit(
-        &app_token(ctx, Access::PUSH).await?,
-        repo,
-        branch_name,
-        &expected_oid,
-        &file_changes,
-        &commit_msg,
-        &trailers,
-    )
+    let (expected, changes, message, trailers) =
+        (&expected_oid, &file_changes, &commit_msg, &trailers);
+    let oid = with_app_token(ctx.config, repo, Access::PUSH, |token| async move {
+        github_create_commit(
+            &token,
+            repo,
+            branch_name,
+            expected,
+            changes,
+            message,
+            trailers,
+        )
+        .await
+    })
     .await?;
     log_and_send(
         db,
@@ -2597,6 +2673,16 @@ pub async fn send_message(
         ));
     }
 
+    // The App pushes whatever a follow-up makes Claude write, so the sender needs push access
+    // of their own, whoever started the task. Marking it done pushes nothing.
+    let task_repo = sqlx::query_scalar::<_, String>("SELECT repo FROM tasks WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&state.db)
+        .await?;
+    if req.content.trim() != "__done__" {
+        require_push_access(&state.config, &state.db, &user.0.sub, &task_repo).await?;
+    }
+
     let image_url_json = req
         .image_urls
         .as_ref()
@@ -2820,6 +2906,7 @@ pub async fn reopen_task(
     let short_id = &id[..6];
 
     require_push_access(&state.config, &state.db, &user.0.sub, &task.repo).await?;
+    require_app_access(&state.config, &task.repo).await?;
     // Get the reopening user's git identity
     let git_id = get_git_identity(&state.db, &user.0.sub).await?;
 
@@ -3089,10 +3176,11 @@ async fn run_reopen_pipeline(
 
         seed_agent_repo(ctx, &name, &[branch_name], &tx).await?;
         // The base branch is only context for Claude (e.g. `git diff origin/main`).
-        let synced = match app_token(ctx, Access::READ).await {
-            Ok(token) => mirror::sync_to_agent(config, repo, &token, &name, &[base_branch]).await,
-            Err(e) => Err(e),
-        };
+        let agent = &name;
+        let synced = with_app_token(config, repo, Access::READ, |token| async move {
+            mirror::sync_to_agent(config, repo, &token, agent, &[base_branch]).await
+        })
+        .await;
         if let Err(e) = synced {
             tracing::warn!("Could not fetch base branch {base_branch} for {name}: {e}");
         }
@@ -3958,13 +4046,10 @@ async fn maybe_auto_open_pr(
         log_and_send(&db, &task.id, &tx, "[STEP] Opening pull request...");
         // Nobody asked for this PR in person, so the App opens it: intake keeps working
         // whatever happens to the source's run_as_user token.
-        let opened = async {
-            let token = config
-                .github_app()?
-                .token(&task.repo, Access::OPEN_PR)
-                .await?;
-            open_pr_for_task(&db, &config, &token, &task, &acting_user).await
-        }
+        let (db_ref, config_ref, task_ref, user_ref) = (&db, &config, &task, &acting_user);
+        let opened = with_app_token(&config, &task.repo, Access::OPEN_PR, |token| async move {
+            open_pr_for_task(db_ref, config_ref, &token, task_ref, user_ref).await
+        })
         .await;
         match opened {
             Ok((pr_url, _)) => {

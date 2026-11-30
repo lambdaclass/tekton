@@ -579,15 +579,20 @@ pub async fn set_user_repos(
     Ok(axum::Json(req.repos))
 }
 
-/// Whether `repo` is a plain `owner/name`, safe to put in an API path.
-fn valid_repo_name(repo: &str) -> bool {
+/// The owner and name of `repo`, if it is a plain `owner/name`, safe to put in an API path.
+pub fn split_repo(repo: &str) -> Option<(&str, &str)> {
     let part_ok = |s: &str| {
         !s.is_empty()
             && !s.starts_with('.')
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
-    matches!(repo.split_once('/'), Some((owner, name)) if part_ok(owner) && part_ok(name))
+    repo.split_once('/')
+        .filter(|(owner, name)| part_ok(owner) && part_ok(name))
+}
+
+fn valid_repo_name(repo: &str) -> bool {
+    split_repo(repo).is_some()
 }
 
 /// What a user's own GitHub access to a repo must allow.
