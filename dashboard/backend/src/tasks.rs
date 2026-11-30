@@ -284,13 +284,13 @@ pub async fn list_tasks(
     // We'll collect bind values as strings for the dynamic query
     let mut bind_values: Vec<String> = Vec::new();
 
-    // Non-admin users see tasks they created OR tasks from repos they have access to
+    // Non-admin users see tasks they created or asked for, and tasks from repos they can access
     if user.0.role != "admin" {
         let org_prefix = format!("{}/%", state.config.github_org);
         if user.0.role == "member" {
             // Members can see tasks from any repo in the org, plus repos explicitly granted
             conditions.push(format!(
-                "(created_by = ${bind_idx} OR repo LIKE ${} OR repo IN \
+                "(created_by = ${bind_idx} OR requested_by = ${bind_idx} OR repo LIKE ${} OR repo IN \
                  (SELECT repo FROM user_repo_permissions WHERE github_login = ${}))",
                 bind_idx + 1,
                 bind_idx + 2,
@@ -302,7 +302,7 @@ pub async fn list_tasks(
         } else {
             // Viewers only see tasks from repos explicitly granted
             conditions.push(format!(
-                "(created_by = ${bind_idx} OR repo IN \
+                "(created_by = ${bind_idx} OR requested_by = ${bind_idx} OR repo IN \
                  (SELECT repo FROM user_repo_permissions WHERE github_login = ${}))",
                 bind_idx + 1,
             ));
@@ -761,21 +761,28 @@ async fn run_task_pipeline(
         ..
     } = ctx;
     // Generate a short name for the task using Claude
-    let task_name =
-        match generate_task_name(db, &config.secrets_encryption_key, created_by, prompt).await {
-            Ok(name) if !name.is_empty() => {
-                tracing::info!("Generated task name for {task_id}: {name}");
-                name
-            }
-            Ok(_) => {
-                tracing::warn!("Empty task name generated for {task_id}, using fallback");
-                format!("task-{short_id}")
-            }
-            Err(e) => {
-                tracing::warn!("Failed to generate task name for {task_id}: {e}");
-                format!("task-{short_id}")
-            }
-        };
+    let task_name = match generate_task_name(
+        db,
+        &config.secrets_encryption_key,
+        task_id,
+        created_by,
+        prompt,
+    )
+    .await
+    {
+        Ok(name) if !name.is_empty() => {
+            tracing::info!("Generated task name for {task_id}: {name}");
+            name
+        }
+        Ok(_) => {
+            tracing::warn!("Empty task name generated for {task_id}, using fallback");
+            format!("task-{short_id}")
+        }
+        Err(e) => {
+            tracing::warn!("Failed to generate task name for {task_id}: {e}");
+            format!("task-{short_id}")
+        }
+    };
 
     // Save the generated name to the DB
     let _ = sqlx::query("UPDATE tasks SET name = $1 WHERE id = $2")
@@ -977,9 +984,7 @@ async fn run_task_pipeline(
     }
     log_and_send(db, task_id, &tx, "[STEP] Running Claude...");
     let result = match run_claude_streaming(
-        db,
-        &config.secrets_encryption_key,
-        created_by,
+        &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by).await?,
         &agent_name,
         &effective_prompt,
         tx.clone(),
@@ -1104,73 +1109,50 @@ async fn run_task_pipeline(
     Ok(())
 }
 
-/// Build the shell export fragment that sets AI credentials for a user.
-/// Returns (env_export_string, model_flag) where model_flag is always `""`.
-/// Model selection uses ANTHROPIC_MODEL env var rather than --model flag to
-/// avoid the Claude CLI's client-side validation against Anthropic-only names.
-async fn build_claude_auth_env(
+/// The AI credentials a task runs on. An intake task runs on the global key, so a source's
+/// `run_as_user` doesn't pay for its tasks without knowing it; any other task runs on its
+/// creator's own key when they set one.
+async fn task_ai_config(
     db: &PgPool,
     encryption_key: &str,
+    task_id: &str,
     created_by: &str,
-) -> Result<(String, String), AppError> {
-    match settings::get_user_ai_config(db, encryption_key, created_by).await? {
-        Some(cfg) if cfg.provider == "openrouter" => {
+) -> Result<settings::UserAiConfig, AppError> {
+    if !is_intake_task(db, task_id).await? {
+        if let Some(cfg) = settings::get_user_ai_config(db, encryption_key, created_by).await? {
+            return Ok(cfg);
+        }
+    }
+    settings::get_global_ai_config(db, encryption_key)
+        .await?
+        .ok_or_else(|| {
+            AppError::Internal(
+                "No AI provider configured. Go to Settings → AI Provider to connect your account, or ask an admin to set up a global API key."
+                    .into(),
+            )
+        })
+}
+
+/// The shell export fragment that sets `cfg`'s credentials for the Claude CLI. The model
+/// goes in ANTHROPIC_MODEL rather than --model, which the CLI checks against Anthropic-only
+/// names.
+fn claude_auth_env(cfg: &settings::UserAiConfig) -> String {
+    match cfg.provider.as_str() {
+        "openrouter" => {
             let model = cfg
                 .model
                 .as_deref()
                 .unwrap_or("anthropic/claude-sonnet-4.6");
-            Ok((
-                format!(
-                    "export ANTHROPIC_BASE_URL='https://openrouter.ai/api' ANTHROPIC_AUTH_TOKEN='{}' ANTHROPIC_API_KEY='' ANTHROPIC_MODEL='{}'",
-                    cfg.api_key, model
-                ),
-                String::new(),
-            ))
-        }
-        Some(cfg) if cfg.provider == "anthropic-oauth" => Ok((
             format!(
-                "export CLAUDE_CODE_OAUTH_TOKEN='{}' ANTHROPIC_API_KEY=''",
-                cfg.api_key
-            ),
-            String::new(),
-        )),
-        Some(cfg) => Ok((
-            format!("export ANTHROPIC_API_KEY='{}'", cfg.api_key),
-            String::new(),
-        )),
-        None => {
-            // Fallback to the global admin-configured key
-            match settings::get_global_ai_config(db, encryption_key).await? {
-                Some(cfg) if cfg.provider == "openrouter" => {
-                    let model = cfg
-                        .model
-                        .as_deref()
-                        .unwrap_or("anthropic/claude-sonnet-4.6");
-                    Ok((
-                        format!(
-                            "export ANTHROPIC_BASE_URL='https://openrouter.ai/api' ANTHROPIC_AUTH_TOKEN='{}' ANTHROPIC_API_KEY='' ANTHROPIC_MODEL='{}'",
-                            cfg.api_key, model
-                        ),
-                        String::new(),
-                    ))
-                }
-                Some(cfg) if cfg.provider == "anthropic-oauth" => Ok((
-                    format!(
-                "export CLAUDE_CODE_OAUTH_TOKEN='{}' ANTHROPIC_API_KEY=''",
-                cfg.api_key
-            ),
-                    String::new(),
-                )),
-                Some(cfg) => Ok((
-                    format!("export ANTHROPIC_API_KEY='{}'", cfg.api_key),
-                    String::new(),
-                )),
-                None => Err(AppError::Internal(
-                    "No AI provider configured. Go to Settings → AI Provider to connect your account, or ask an admin to set up a global API key."
-                        .into(),
-                )),
-            }
+                "export ANTHROPIC_BASE_URL='https://openrouter.ai/api' ANTHROPIC_AUTH_TOKEN='{}' ANTHROPIC_API_KEY='' ANTHROPIC_MODEL='{}'",
+                cfg.api_key, model
+            )
         }
+        "anthropic-oauth" => format!(
+            "export CLAUDE_CODE_OAUTH_TOKEN='{}' ANTHROPIC_API_KEY=''",
+            cfg.api_key
+        ),
+        _ => format!("export ANTHROPIC_API_KEY='{}'", cfg.api_key),
     }
 }
 
@@ -1180,14 +1162,11 @@ async fn build_claude_auth_env(
 async fn generate_task_name(
     db: &PgPool,
     encryption_key: &str,
+    task_id: &str,
     created_by: &str,
     prompt: &str,
 ) -> Result<String, AppError> {
-    let cfg = settings::get_user_ai_config(db, encryption_key, created_by)
-        .await?
-        .ok_or_else(|| {
-            AppError::Internal("No AI provider configured for task name generation".into())
-        })?;
+    let cfg = task_ai_config(db, encryption_key, task_id, created_by).await?;
 
     let naming_prompt = format!(
         "Generate a very short name (3-5 words, no quotes, no punctuation) that summarizes this coding task. \
@@ -1316,19 +1295,17 @@ fn build_disallowed_tools_flag(policy: Option<&crate::models::RepoPolicy>) -> St
 }
 
 async fn run_claude_streaming(
-    db: &PgPool,
-    encryption_key: &str,
-    created_by: &str,
+    ai: &settings::UserAiConfig,
     agent_name: &str,
     prompt: &str,
     tx: broadcast::Sender<String>,
     policy: Option<&crate::models::RepoPolicy>,
 ) -> Result<shell::ClaudeStreamResult, AppError> {
-    let (auth_env, model_flag) = build_claude_auth_env(db, encryption_key, created_by).await?;
+    let auth_env = claude_auth_env(ai);
     let disallowed_flag = build_disallowed_tools_flag(policy);
     let escaped_prompt = prompt.replace('\'', "'\\''");
     let claude_cmd = format!(
-        "source /home/agent/.env.sh 2>/dev/null ; {auth_env} && cd /home/agent/repo && claude --dangerously-skip-permissions --output-format stream-json --verbose {model_flag} {disallowed_flag} --append-system-prompt {} -p '{escaped_prompt}'",
+        "source /home/agent/.env.sh 2>/dev/null ; {auth_env} && cd /home/agent/repo && claude --dangerously-skip-permissions --output-format stream-json --verbose {disallowed_flag} --append-system-prompt {} -p '{escaped_prompt}'",
         shq(AGENT_SYSTEM_PROMPT)
     );
     shell::agent_exec_claude_streaming(agent_name, &claude_cmd, tx).await
@@ -1336,21 +1313,19 @@ async fn run_claude_streaming(
 
 /// Run Claude with --continue to maintain conversation context for follow-ups.
 async fn run_claude_continue(
-    db: &PgPool,
-    encryption_key: &str,
-    created_by: &str,
+    ai: &settings::UserAiConfig,
     agent_name: &str,
     prompt: &str,
     tx: broadcast::Sender<String>,
     policy: Option<&crate::models::RepoPolicy>,
 ) -> Result<shell::ClaudeStreamResult, AppError> {
-    let (auth_env, model_flag) = build_claude_auth_env(db, encryption_key, created_by).await?;
+    let auth_env = claude_auth_env(ai);
     let disallowed_flag = build_disallowed_tools_flag(policy);
     let escaped_prompt = prompt.replace('\'', "'\\''");
     let claude_cmd = format!(
         "source /home/agent/.env.sh 2>/dev/null ; {auth_env} && cd /home/agent/repo && \
          claude --dangerously-skip-permissions --output-format stream-json --verbose \
-         {model_flag} {disallowed_flag} --append-system-prompt {} --continue -p '{escaped_prompt}'",
+         {disallowed_flag} --append-system-prompt {} --continue -p '{escaped_prompt}'",
         shq(AGENT_SYSTEM_PROMPT)
     );
     shell::agent_exec_claude_streaming(agent_name, &claude_cmd, tx).await
@@ -1755,9 +1730,7 @@ async fn follow_up_loop(
         let _ = tx.send("[FOLLOWUP] Running Claude with follow-up...".to_string());
 
         let result = match run_claude_continue(
-            db,
-            &config.secrets_encryption_key,
-            created_by,
+            &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by).await?,
             agent_name,
             &combined_prompt,
             tx.clone(),
@@ -1782,9 +1755,8 @@ async fn follow_up_loop(
                     &combined_prompt,
                 );
                 run_claude_streaming(
-                    db,
-                    &config.secrets_encryption_key,
-                    created_by,
+                    &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by)
+                        .await?,
                     agent_name,
                     &context_prompt,
                     tx.clone(),
@@ -3696,9 +3668,7 @@ async fn generate_pr_body(
     );
 
     // 4. Call Claude to generate the description
-    let cfg = settings::get_user_ai_config(db, encryption_key, created_by)
-        .await?
-        .ok_or_else(|| AppError::Internal("No AI provider configured".into()))?;
+    let cfg = task_ai_config(db, encryption_key, &task.id, created_by).await?;
 
     let mut env_args = vec![
         format!(

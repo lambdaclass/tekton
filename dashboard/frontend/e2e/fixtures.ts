@@ -19,6 +19,7 @@ export const TEST_IDS = {
     completedNoPR: "task-completed-nopr",
     tinyCost: "task-tiny-cost",
     old: "task-old",
+    intakeRequested: "task-intake-requested",
   },
   users: {
     admin: "testadmin",

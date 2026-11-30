@@ -404,8 +404,9 @@ pub async fn check_repo_permission(
 }
 
 /// Check if a user can access a task.
-/// Access is granted if the user is an admin, created the task, or has
-/// permission to the task's repo (via org membership or explicit grant).
+/// Access is granted if the user is an admin, created the task, asked for it (moved
+/// its intake issue to pending), or has permission to the task's repo (via org
+/// membership or explicit grant).
 pub async fn check_task_ownership(
     db: &PgPool,
     task_id: &str,
@@ -417,13 +418,13 @@ pub async fn check_task_ownership(
         return Ok(());
     }
 
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT created_by, repo FROM tasks WHERE id = $1")
+    let row: Option<(String, Option<String>, String)> =
+        sqlx::query_as("SELECT created_by, requested_by, repo FROM tasks WHERE id = $1")
             .bind(task_id)
             .fetch_optional(db)
             .await?;
 
-    let (created_by, repo) = match row {
+    let (created_by, requested_by, repo) = match row {
         Some(r) => r,
         None => {
             return Err(AppError::Forbidden(
@@ -432,8 +433,7 @@ pub async fn check_task_ownership(
         }
     };
 
-    // Allow if user created the task
-    if created_by == github_login {
+    if created_by == github_login || requested_by.as_deref() == Some(github_login) {
         return Ok(());
     }
 

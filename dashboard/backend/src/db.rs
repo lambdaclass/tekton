@@ -417,13 +417,6 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     ] {
         let _ = sqlx::query(col_sql).execute(pool).await;
     }
-    // Migrate orphan pending issues (no task spawned yet) to backlog
-    let _ = sqlx::query(
-        "UPDATE intake_issues SET status = 'backlog' WHERE status = 'pending' AND task_id IS NULL",
-    )
-    .execute(pool)
-    .await;
-
     // Slack notifications: a source posts to one channel with its own bot token;
     // each issue remembers its thread and what was last announced there
     for col_sql in &[
@@ -436,9 +429,22 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         "ALTER TABLE intake_issues ADD COLUMN IF NOT EXISTS slack_notified_pr_url TEXT",
         // The admin who last moved the issue to pending on the board
         "ALTER TABLE intake_issues ADD COLUMN IF NOT EXISTS promoted_by TEXT",
+        // New issues go straight to pending instead of waiting in the backlog
+        "ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS auto_launch BOOLEAN NOT NULL DEFAULT false",
     ] {
         sqlx::query(col_sql).execute(pool).await?;
     }
+
+    // Migrate orphan pending issues (no task spawned yet) from before the backlog existed.
+    // Issues someone moved to pending, or that an auto-launch source queued, stay there
+    // while they wait for a free slot.
+    let _ = sqlx::query(
+        "UPDATE intake_issues SET status = 'backlog' \
+         WHERE status = 'pending' AND task_id IS NULL AND promoted_by IS NULL \
+         AND source_id NOT IN (SELECT id FROM intake_sources WHERE auto_launch)",
+    )
+    .execute(pool)
+    .await;
 
     // Create intake_poll_log table
     sqlx::query(

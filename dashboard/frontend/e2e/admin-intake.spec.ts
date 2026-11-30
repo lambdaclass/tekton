@@ -195,12 +195,15 @@ test.describe.serial('Admin - Intake Sources CRUD', () => {
     await dialog.locator('#intake-user').fill('testadmin');
     await dialog.locator('#intake-interval').fill('60');
     await dialog.locator('#intake-max-concurrent').fill('5');
+    await dialog.locator('#intake-auto-launch').check();
 
     await dialog.getByRole('button', { name: 'Create Source' }).click();
 
     // Wait for the new source to appear in the table
     await expect(section.getByText(SOURCE_NAME)).toBeVisible({ timeout: 10000 });
     await expect(section.getByText('e2eorg/e2erepo')).toBeVisible();
+    const row = section.locator('tr').filter({ hasText: SOURCE_NAME });
+    await expect(row.getByText('Auto', { exact: true })).toBeVisible();
   });
 
   test('created source persists on fresh load', async ({ adminPage: page }) => {
@@ -229,17 +232,21 @@ test.describe.serial('Admin - Intake Sources CRUD', () => {
     await expect(dialog.locator('#intake-repo')).toHaveValue('e2eorg/e2erepo');
     await expect(dialog.locator('#intake-branch')).toHaveValue('develop');
     await expect(dialog.locator('#intake-user')).toHaveValue('testadmin');
+    await expect(dialog.locator('#intake-auto-launch')).toBeChecked();
 
-    // Edit the name and repo
+    // Edit the name and repo, and turn auto-launch off
     await dialog.locator('#intake-name').fill(EDITED_NAME);
     await dialog.locator('#intake-repo').fill('e2eorg/edited-repo');
     await dialog.locator('#intake-interval').fill('120');
+    await dialog.locator('#intake-auto-launch').uncheck();
 
     await dialog.getByRole('button', { name: 'Save Changes' }).click();
 
     // Verify updated values in the table
     await expect(section.getByText(EDITED_NAME)).toBeVisible({ timeout: 10000 });
     await expect(section.getByText('e2eorg/edited-repo')).toBeVisible();
+    const editedRow = section.locator('tr').filter({ hasText: EDITED_NAME });
+    await expect(editedRow.getByText('Auto', { exact: true })).not.toBeVisible();
   });
 
   test('edited source persists on fresh load', async ({ adminPage: page }) => {
@@ -272,5 +279,24 @@ test.describe.serial('Admin - Intake Sources CRUD', () => {
 
     const section = page.locator('[class*="card"]').filter({ hasText: 'Intake Sources' });
     await expect(section.getByText(EDITED_NAME)).not.toBeVisible();
+  });
+});
+
+test.describe('Intake task requester', () => {
+  const taskId = TEST_IDS.tasks.intakeRequested;
+
+  test('whoever asked for an intake task can open it without repo access', async ({ viewerPage: page }) => {
+    const resp = await page.request.get(`/api/tasks/${taskId}`);
+    expect(resp.status()).toBe(200);
+
+    const list = await page.request.get('/api/tasks?per_page=200');
+    expect(list.ok()).toBeTruthy();
+    const { tasks } = (await list.json()) as { tasks: { id: string }[] };
+    expect(tasks.map((t) => t.id)).toContain(taskId);
+  });
+
+  test('others without repo access still cannot', async ({ memberPage: page }) => {
+    const resp = await page.request.get(`/api/tasks/${taskId}`);
+    expect(resp.status()).toBe(403);
   });
 });

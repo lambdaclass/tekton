@@ -1239,6 +1239,7 @@ interface IntakeFormState {
   run_as_user: string;
   poll_interval_secs: number;
   max_concurrent_tasks: number;
+  auto_launch: boolean;
   prompt_template: string;
   slack_channel_id: string;
   slack_bot_token: string;
@@ -1263,6 +1264,7 @@ const INITIAL_INTAKE_FORM: IntakeFormState = {
   run_as_user: '',
   poll_interval_secs: 300,
   max_concurrent_tasks: 3,
+  auto_launch: false,
   prompt_template: DEFAULT_PROMPT_TEMPLATE,
   slack_channel_id: '',
   slack_bot_token: '',
@@ -1370,7 +1372,8 @@ function IntakeSourceDialog({
                   <Info className="h-4 w-4 text-muted-foreground cursor-help" />
                 </TooltipTrigger>
                 <TooltipContent side="right" className="max-w-xs text-left">
-                  The Tekton user whose permissions and identity will be used when creating and running tasks from this intake source.
+                  The Tekton user whose GitHub token reads this source's issues. Its tasks run on the
+                  global AI key, never this user's own.
                 </TooltipContent>
               </Tooltip>
             </div>
@@ -1411,6 +1414,22 @@ function IntakeSourceDialog({
               value={form.max_concurrent_tasks}
               onChange={(e) => setForm((s) => ({ ...s, max_concurrent_tasks: Number(e.target.value) }))}
             />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <input
+                id="intake-auto-launch"
+                type="checkbox"
+                className="size-4 accent-primary"
+                checked={form.auto_launch}
+                onChange={(e) => setForm((s) => ({ ...s, auto_launch: e.target.checked }))}
+              />
+              <Label htmlFor="intake-auto-launch">Launch new issues automatically</Label>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              New issues skip the backlog and start as soon as a slot is free, without anyone
+              moving them to Pending.
+            </p>
           </div>
           <div className="space-y-2">
             <div className="flex items-center gap-1.5">
@@ -1563,6 +1582,7 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       run_as_user: s.run_as_user,
       poll_interval_secs: s.poll_interval_secs,
       max_concurrent_tasks: s.max_concurrent_tasks,
+      auto_launch: s.auto_launch,
       prompt_template: s.prompt_template ?? DEFAULT_PROMPT_TEMPLATE,
       slack_channel_id: s.slack_channel_id ?? '',
       slack_bot_token: '',
@@ -1583,6 +1603,7 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       run_as_user: editForm.run_as_user,
       poll_interval_secs: editForm.poll_interval_secs,
       max_concurrent_tasks: editForm.max_concurrent_tasks,
+      auto_launch: editForm.auto_launch,
       slack_channel_id: editForm.slack_channel_id.trim(),
       slack_bot_token: editForm.slack_bot_token.trim() || undefined,
     };
@@ -1602,6 +1623,7 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       run_as_user: newSource.run_as_user,
       poll_interval_secs: newSource.poll_interval_secs,
       max_concurrent_tasks: newSource.max_concurrent_tasks,
+      auto_launch: newSource.auto_launch,
       slack_channel_id: newSource.slack_channel_id.trim() || undefined,
       slack_bot_token: newSource.slack_bot_token.trim() || undefined,
     });
@@ -1647,6 +1669,9 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
                     <td className="py-2 pr-4">
                       <div className="flex gap-1">
                         <Badge variant="secondary">{s.provider}</Badge>
+                        {s.auto_launch && (
+                          <Badge variant="outline" title="New issues start without being moved to Pending">Auto</Badge>
+                        )}
                         {s.slack_channel_id && s.has_slack_token && (
                           <Badge variant="outline" title={`Posts to Slack channel ${s.slack_channel_id}`}>Slack</Badge>
                         )}
