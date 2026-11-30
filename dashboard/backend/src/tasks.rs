@@ -1163,7 +1163,7 @@ fn claude_auth_env(cfg: &settings::UserAiConfig) -> String {
     let assignments: Vec<String> = claude_auth_vars(cfg)
         .iter()
         .filter_map(|var| var.split_once('='))
-        .map(|(key, value)| format!("{key}='{value}'"))
+        .map(|(key, value)| format!("{key}={}", shq(value)))
         .collect();
     format!("export {}", assignments.join(" "))
 }
@@ -4147,6 +4147,18 @@ mod tests {
         assert_eq!(
             claude_auth_env(&cfg("anthropic-oauth", None)),
             "export CLAUDE_CODE_OAUTH_TOKEN='secret' ANTHROPIC_API_KEY=''"
+        );
+        // A quote in a stored key or model can't break out of the export
+        let quoted = settings::UserAiConfig {
+            provider: "openrouter".into(),
+            api_key: "k'; touch /tmp/pwn #".into(),
+            model: Some("m'x".into()),
+        };
+        assert_eq!(
+            claude_auth_env(&quoted),
+            "export ANTHROPIC_BASE_URL='https://openrouter.ai/api' \
+             ANTHROPIC_AUTH_TOKEN='k'\\''; touch /tmp/pwn #' ANTHROPIC_API_KEY='' \
+             ANTHROPIC_MODEL='m'\\''x'"
         );
     }
 
