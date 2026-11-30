@@ -1133,32 +1133,45 @@ async fn task_ai_config(
         })
 }
 
-/// The shell export fragment that sets `cfg`'s credentials for the Claude CLI. The model
+/// The `KEY=value` assignments that give the Claude CLI `cfg`'s credentials. The model
 /// goes in ANTHROPIC_MODEL rather than --model, which the CLI checks against Anthropic-only
 /// names.
-fn claude_auth_env(cfg: &settings::UserAiConfig) -> String {
+fn claude_auth_vars(cfg: &settings::UserAiConfig) -> Vec<String> {
     match cfg.provider.as_str() {
         "openrouter" => {
             let model = cfg
                 .model
                 .as_deref()
                 .unwrap_or("anthropic/claude-sonnet-4.6");
-            format!(
-                "export ANTHROPIC_BASE_URL='https://openrouter.ai/api' ANTHROPIC_AUTH_TOKEN='{}' ANTHROPIC_API_KEY='' ANTHROPIC_MODEL='{}'",
-                cfg.api_key, model
-            )
+            vec![
+                "ANTHROPIC_BASE_URL=https://openrouter.ai/api".to_string(),
+                format!("ANTHROPIC_AUTH_TOKEN={}", cfg.api_key),
+                "ANTHROPIC_API_KEY=".to_string(),
+                format!("ANTHROPIC_MODEL={model}"),
+            ]
         }
-        "anthropic-oauth" => format!(
-            "export CLAUDE_CODE_OAUTH_TOKEN='{}' ANTHROPIC_API_KEY=''",
-            cfg.api_key
-        ),
-        _ => format!("export ANTHROPIC_API_KEY='{}'", cfg.api_key),
+        "anthropic-oauth" => vec![
+            format!("CLAUDE_CODE_OAUTH_TOKEN={}", cfg.api_key),
+            "ANTHROPIC_API_KEY=".to_string(),
+        ],
+        _ => vec![format!("ANTHROPIC_API_KEY={}", cfg.api_key)],
     }
+}
+
+/// The shell export fragment that sets `cfg`'s credentials for the Claude CLI.
+fn claude_auth_env(cfg: &settings::UserAiConfig) -> String {
+    let assignments: Vec<String> = claude_auth_vars(cfg)
+        .iter()
+        .filter_map(|var| var.split_once('='))
+        .map(|(key, value)| format!("{key}='{value}'"))
+        .collect();
+    format!("export {}", assignments.join(" "))
 }
 
 /// Generate a short task name from the prompt using Claude CLI.
 /// Runs as a non-root user since claude --dangerously-skip-permissions refuses root.
-/// Returns Err if the user has no AI config — the call site falls back gracefully.
+/// Returns Err when no AI config is available (neither the creator's own nor the global
+/// one; intake tasks only ever use the global one) — the call site falls back gracefully.
 async fn generate_task_name(
     db: &PgPool,
     encryption_key: &str,
@@ -1173,26 +1186,8 @@ async fn generate_task_name(
          Reply with ONLY the name, nothing else.\n\nTask: {}", prompt
     );
 
-    let mut env_args = vec![
-        format!(
-            "ANTHROPIC_API_KEY={}",
-            if cfg.provider == "openrouter" {
-                ""
-            } else {
-                &cfg.api_key
-            }
-        ),
-        "HOME=/tmp".to_string(),
-    ];
-    if cfg.provider == "openrouter" {
-        let model = cfg
-            .model
-            .as_deref()
-            .unwrap_or("anthropic/claude-sonnet-4.6");
-        env_args.push(format!("ANTHROPIC_AUTH_TOKEN={}", cfg.api_key));
-        env_args.push("ANTHROPIC_BASE_URL=https://openrouter.ai/api".to_string());
-        env_args.push(format!("ANTHROPIC_MODEL={model}"));
-    }
+    let mut env_args = claude_auth_vars(&cfg);
+    env_args.push("HOME=/tmp".to_string());
 
     let mut cmd_args = vec!["-u".to_string(), "nobody".to_string(), "env".to_string()];
     cmd_args.extend(env_args);
@@ -3670,26 +3665,8 @@ async fn generate_pr_body(
     // 4. Call Claude to generate the description
     let cfg = task_ai_config(db, encryption_key, &task.id, created_by).await?;
 
-    let mut env_args = vec![
-        format!(
-            "ANTHROPIC_API_KEY={}",
-            if cfg.provider == "openrouter" {
-                ""
-            } else {
-                &cfg.api_key
-            }
-        ),
-        "HOME=/tmp".to_string(),
-    ];
-    if cfg.provider == "openrouter" {
-        let model = cfg
-            .model
-            .as_deref()
-            .unwrap_or("anthropic/claude-sonnet-4.6");
-        env_args.push(format!("ANTHROPIC_AUTH_TOKEN={}", cfg.api_key));
-        env_args.push("ANTHROPIC_BASE_URL=https://openrouter.ai/api".to_string());
-        env_args.push(format!("ANTHROPIC_MODEL={model}"));
-    }
+    let mut env_args = claude_auth_vars(&cfg);
+    env_args.push("HOME=/tmp".to_string());
 
     let mut cmd_args = vec!["-u".to_string(), "nobody".to_string(), "env".to_string()];
     cmd_args.extend(env_args);
@@ -4138,6 +4115,40 @@ pub async fn get_task_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_auth_vars_per_provider() {
+        let cfg = |provider: &str, model: Option<&str>| settings::UserAiConfig {
+            provider: provider.into(),
+            api_key: "secret".into(),
+            model: model.map(Into::into),
+        };
+        assert_eq!(
+            claude_auth_vars(&cfg("openrouter", None)),
+            [
+                "ANTHROPIC_BASE_URL=https://openrouter.ai/api",
+                "ANTHROPIC_AUTH_TOKEN=secret",
+                "ANTHROPIC_API_KEY=",
+                "ANTHROPIC_MODEL=anthropic/claude-sonnet-4.6",
+            ]
+        );
+        assert_eq!(
+            claude_auth_vars(&cfg("openrouter", Some("openai/gpt-5")))[3],
+            "ANTHROPIC_MODEL=openai/gpt-5"
+        );
+        assert_eq!(
+            claude_auth_vars(&cfg("anthropic-oauth", None)),
+            ["CLAUDE_CODE_OAUTH_TOKEN=secret", "ANTHROPIC_API_KEY="]
+        );
+        assert_eq!(
+            claude_auth_vars(&cfg("anthropic", None)),
+            ["ANTHROPIC_API_KEY=secret"]
+        );
+        assert_eq!(
+            claude_auth_env(&cfg("anthropic-oauth", None)),
+            "export CLAUDE_CODE_OAUTH_TOKEN='secret' ANTHROPIC_API_KEY=''"
+        );
+    }
 
     #[test]
     fn intake_source_types() {

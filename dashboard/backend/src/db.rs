@@ -435,17 +435,6 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         sqlx::query(col_sql).execute(pool).await?;
     }
 
-    // Migrate orphan pending issues (no task spawned yet) from before the backlog existed.
-    // Issues someone moved to pending, or that an auto-launch source queued, stay there
-    // while they wait for a free slot.
-    let _ = sqlx::query(
-        "UPDATE intake_issues SET status = 'backlog' \
-         WHERE status = 'pending' AND task_id IS NULL AND promoted_by IS NULL \
-         AND source_id NOT IN (SELECT id FROM intake_sources WHERE auto_launch)",
-    )
-    .execute(pool)
-    .await;
-
     // Create intake_poll_log table
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS intake_poll_log (

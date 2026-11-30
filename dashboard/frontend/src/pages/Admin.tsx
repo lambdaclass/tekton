@@ -1428,7 +1428,8 @@ function IntakeSourceDialog({
             </div>
             <p className="text-xs text-muted-foreground">
               New issues skip the backlog and start as soon as a slot is free, without anyone
-              moving them to Pending.
+              moving them to Pending. The issue's text becomes the agent's prompt with no one
+              reviewing it first, so use a label filter only trusted people can apply.
             </p>
           </div>
           <div className="space-y-2">

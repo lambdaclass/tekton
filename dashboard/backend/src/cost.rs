@@ -76,7 +76,8 @@ pub async fn cost_by_user(
     let rows = sqlx::query_as::<_, CostSummaryRow>(
         "SELECT \
             CASE WHEN t.source_type LIKE 'intake\\_%' \
-                 THEN 'intake: ' || COALESCE(s.name, 'deleted source') \
+                 THEN COALESCE('intake: ' || s.name || ' (#' || s.id || ')', \
+                               'intake: deleted source') \
                  ELSE COALESCE(t.created_by, 'unknown') END as group_key, \
             COALESCE(SUM(t.total_input_tokens), 0)::BIGINT as total_input_tokens, \
             COALESCE(SUM(t.total_output_tokens), 0)::BIGINT as total_output_tokens, \
