@@ -500,11 +500,6 @@ VALUES
     (1, 'SYNC-2', 'https://github.com/testorg/testrepo/issues/902', 'Sync test issue 2', 'review',       'task-sync-2', NOW() - INTERVAL '1 hour', NOW() - INTERVAL '30 minutes'),
     (1, 'SYNC-3', 'https://github.com/testorg/testrepo/issues/903', 'Sync test issue 3', 'backlog',      NULL,          NOW() - INTERVAL '1 hour', NOW() - INTERVAL '30 minutes');
 
--- An intake task testviewer asked for, on a repo neither testviewer nor testmember can access
-INSERT INTO tasks (id, prompt, repo, base_branch, status, created_by, requested_by, source_type, name, created_at, updated_at)
-VALUES ('task-intake-requested', 'Requested intake task', 'otherorg/private', 'main', 'completed',
-  'testadmin', 'testviewer', 'intake_github', 'Requested intake task', NOW() - INTERVAL '1 hour', NOW() - INTERVAL '30 minutes');
-
 -- ============================================================
 -- Seed: Slack notification source, tasks and issues (intake-slack.spec.ts)
 -- ============================================================

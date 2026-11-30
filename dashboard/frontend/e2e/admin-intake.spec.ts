@@ -281,22 +281,3 @@ test.describe.serial('Admin - Intake Sources CRUD', () => {
     await expect(section.getByText(EDITED_NAME)).not.toBeVisible();
   });
 });
-
-test.describe('Intake task requester', () => {
-  const taskId = TEST_IDS.tasks.intakeRequested;
-
-  test('whoever asked for an intake task can open it without repo access', async ({ viewerPage: page }) => {
-    const resp = await page.request.get(`/api/tasks/${taskId}`);
-    expect(resp.status()).toBe(200);
-
-    const list = await page.request.get('/api/tasks?per_page=200');
-    expect(list.ok()).toBeTruthy();
-    const { tasks } = (await list.json()) as { tasks: { id: string }[] };
-    expect(tasks.map((t) => t.id)).toContain(taskId);
-  });
-
-  test('others without repo access still cannot', async ({ memberPage: page }) => {
-    const resp = await page.request.get(`/api/tasks/${taskId}`);
-    expect(resp.status()).toBe(403);
-  });
-});

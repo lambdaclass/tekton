@@ -284,13 +284,13 @@ pub async fn list_tasks(
     // We'll collect bind values as strings for the dynamic query
     let mut bind_values: Vec<String> = Vec::new();
 
-    // Non-admin users see tasks they created or asked for, and tasks from repos they can access
+    // Non-admin users see tasks they created OR tasks from repos they have access to
     if user.0.role != "admin" {
         let org_prefix = format!("{}/%", state.config.github_org);
         if user.0.role == "member" {
             // Members can see tasks from any repo in the org, plus repos explicitly granted
             conditions.push(format!(
-                "(created_by = ${bind_idx} OR requested_by = ${bind_idx} OR repo LIKE ${} OR repo IN \
+                "(created_by = ${bind_idx} OR repo LIKE ${} OR repo IN \
                  (SELECT repo FROM user_repo_permissions WHERE github_login = ${}))",
                 bind_idx + 1,
                 bind_idx + 2,
@@ -302,7 +302,7 @@ pub async fn list_tasks(
         } else {
             // Viewers only see tasks from repos explicitly granted
             conditions.push(format!(
-                "(created_by = ${bind_idx} OR requested_by = ${bind_idx} OR repo IN \
+                "(created_by = ${bind_idx} OR repo IN \
                  (SELECT repo FROM user_repo_permissions WHERE github_login = ${}))",
                 bind_idx + 1,
             ));
