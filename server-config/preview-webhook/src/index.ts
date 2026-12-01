@@ -2,6 +2,7 @@ import Fastify from "fastify";
 import { loadConfig, createTokenProvider } from "./config.js";
 import { registerInternalTokenRoute } from "./internal-token.js";
 import { verifySignature, parsePREvent } from "./github.js";
+import { planAction, KeyedQueue } from "./pr-actions.js";
 import {
   prToSlug,
   resolveUniqueSlug,
@@ -18,6 +19,8 @@ import {
 const activePreviews = new Set<string>();
 // Maps "repo#pr" → slug for looking up hashed slugs on non-create events
 const slugByPR = new Map<string, string>();
+// Serialises the work for each "repo#pr"
+const queue = new KeyedQueue();
 
 // Keyed on the raw IncomingMessage so the route handler can retrieve the original bytes
 // without a JSON round-trip that could normalise unicode escapes and break HMAC.
@@ -100,68 +103,63 @@ async function main(): Promise<void> {
       `[webhook] PR #${prNumber} ${event.action} on ${repo} (branch: ${branch})`
     );
 
-    // For create events, resolve a unique slug; for others, look up the stored one
-    const isCreate = event.action === "opened" || event.action === "reopened";
-    let slug: string | null;
-    if (isCreate) {
-      // Query actual containers — the in-memory set may be stale after restarts
-      const liveSlugs = await listActiveSlugs();
-      const allSlugs = new Set([...activePreviews, ...liveSlugs]);
-      slug = resolveUniqueSlug(repoName, prNumber, allSlugs);
-    } else {
-      slug = slugByPR.get(mapKey) ?? prToSlug(repoName, prNumber);
-    }
-
-    if (!slug) {
-      console.error(`[webhook] Could not resolve slug for ${repo}#${prNumber}, skipping`);
-      return reply.code(500).send({ error: "slug_collision" });
-    }
-
     // Respond 202 immediately, process in background
-    void reply.code(202).send({ status: "accepted", slug });
+    void reply.code(202).send({ status: "accepted" });
 
-    // Process asynchronously
-    setImmediate(async () => {
-      try {
-        switch (event.action) {
-          case "opened":
-          case "reopened": {
-            await createPreview(repo, branch, slug);
-            activePreviews.add(slug);
-            slugByPR.set(mapKey, slug);
-            const url = `https://${slug}.${config.previewDomain}`;
-            const meta = await readPreviewMeta(slug);
-            const extraUrls = (meta?.extraHosts ?? []).map(
-              (h) => `https://${h.prefix}-${slug}.${config.previewDomain}`
-            );
-            await addPreviewLinkToPR(repo, prNumber, url, tokenProvider, extraUrls);
-            break;
-          }
-          case "synchronize": {
-            await updatePreview(slug);
-            break;
-          }
-          case "edited": {
-            if (activePreviews.has(slug)) {
-              await ensurePreviewLinkOnPR(repo, prNumber, slug, config.previewDomain, tokenProvider);
-            }
-            break;
-          }
-          case "closed": {
-            activePreviews.delete(slug);
-            slugByPR.delete(mapKey);
-            await destroyPreview(slug);
-            break;
-          }
-          default:
-            console.log(`[webhook] Ignoring action: ${event.action}`);
-        }
-      } catch (error) {
-        console.error(
-          `[webhook] Error processing PR #${prNumber} ${event.action}:`,
-          error
-        );
+    // Decide when the task runs, not now: an earlier event for this PR may
+    // still be creating or destroying its preview.
+    queue.run(mapKey, async () => {
+      // After a restart slugByPR is empty; fall back to the default slug if
+      // a container with that name is running.
+      const defaultSlug = prToSlug(repoName, prNumber);
+      const existing =
+        slugByPR.get(mapKey) ?? (activePreviews.has(defaultSlug) ? defaultSlug : null);
+      const action = planAction(event, existing !== null);
+      if (action === "ignore") {
+        console.log(`[webhook] Nothing to do for ${repo}#${prNumber} ${event.action}`);
+        return;
       }
+
+      switch (action) {
+        case "create": {
+          // Query actual containers — the in-memory set may be stale after restarts
+          const liveSlugs = await listActiveSlugs();
+          const slug = resolveUniqueSlug(
+            repoName,
+            prNumber,
+            new Set([...activePreviews, ...liveSlugs])
+          );
+          if (!slug) {
+            console.error(`[webhook] Could not resolve slug for ${repo}#${prNumber}, skipping`);
+            return;
+          }
+          // Record before building so a failed create can still be torn down
+          // by removing the label or closing the PR.
+          activePreviews.add(slug);
+          slugByPR.set(mapKey, slug);
+          await createPreview(repo, branch, slug);
+          const url = `https://${slug}.${config.previewDomain}`;
+          const meta = await readPreviewMeta(slug);
+          const extraUrls = (meta?.extraHosts ?? []).map(
+            (h) => `https://${h.prefix}-${slug}.${config.previewDomain}`
+          );
+          await addPreviewLinkToPR(repo, prNumber, url, tokenProvider, extraUrls);
+          break;
+        }
+        case "update":
+          await updatePreview(existing!);
+          break;
+        case "ensure-link":
+          await ensurePreviewLinkOnPR(repo, prNumber, existing!, config.previewDomain, tokenProvider);
+          break;
+        case "destroy":
+          activePreviews.delete(existing!);
+          slugByPR.delete(mapKey);
+          await destroyPreview(existing!);
+          break;
+      }
+    }).catch((error) => {
+      console.error(`[webhook] Error processing PR #${prNumber} ${event.action}:`, error);
     });
   });
 
