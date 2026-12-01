@@ -87,7 +87,7 @@ Traffic flow: Browser → Cloudflare (TLS termination with Cloudflare's trusted 
 ### Preview Webhook Flow
 
 ```
-GitHub PR event
+GitHub PR event (only PRs labelled `preview` get a preview)
   → HTTPS → Caddy (webhook.preview.example.com)
     → reverse_proxy → localhost:3100 (preview-webhook service)
       → verifies HMAC-SHA256 signature
@@ -141,6 +141,7 @@ Browser: https://42.preview.example.com/api/users
 |------|---------|
 | `server-config/preview-webhook/src/index.ts` | Fastify server, webhook endpoint |
 | `server-config/preview-webhook/src/github.ts` | HMAC signature verification, PR event parsing |
+| `server-config/preview-webhook/src/pr-actions.ts` | Decides what each PR event does under the `preview` label opt-in; per-PR queue |
 | `server-config/preview-webhook/src/preview.ts` | Shells out to `preview` CLI, adds PR links |
 | `server-config/preview-webhook/src/config.ts` | Environment variable loading; refuses to start without the GitHub App config or with a `GITHUB_TOKEN` set |
 | `server-config/preview-webhook/src/auth.ts` | GitHub App token provider: mints installation tokens narrowed to one repo and permission set, cached per (repo, permissions) |

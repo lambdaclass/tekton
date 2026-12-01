@@ -84,7 +84,7 @@ preview build myorg/myapp feature-branch
 
 ## GitHub Webhook Integration
 
-The webhook server automatically creates, updates, and destroys previews in response to GitHub PR events.
+Previews are opt-in. A PR gets a preview only while it has the `preview` label. Once it has one, the webhook server updates and destroys it in response to GitHub PR events. Create the `preview` label in each repo that uses previews.
 
 ### Setup
 
@@ -98,9 +98,13 @@ The webhook server automatically creates, updates, and destroys previews in resp
 2. **Webhook behavior**:
    | PR Event | Action |
    |----------|--------|
-   | `opened` / `reopened` | Creates a new preview, adds preview URL to PR description |
-   | `synchronize` (new push) | Pulls latest code and rebuilds |
-   | `closed` | Destroys the preview |
+   | `labeled` with `preview` (open PR) | Creates a new preview, adds preview URL to PR description |
+   | `opened` / `reopened` with the `preview` label already on it | Same as above |
+   | `unlabeled` (`preview` removed) | Destroys the preview |
+   | `synchronize` (new push) | Pulls latest code and rebuilds, if the PR has a preview |
+   | `closed` | Destroys the preview, if the PR has one |
+
+   Events for the same PR are handled one at a time, in order.
 
 3. **PR slug format**: The webhook generates a slug from the repo name + PR number (e.g., `myapp-42`).
 

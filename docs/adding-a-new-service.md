@@ -354,8 +354,9 @@ Then install a GitHub webhook on the new repo:
 - **Secret:** value of `WEBHOOK_SECRET` from the server secrets
 - **Events:** Pull requests only
 
-Once active, opening a PR automatically creates a preview and posts the URL
-to the PR description.
+Once active, adding the `preview` label to a PR creates a preview and posts
+the URL to the PR description. Removing the label destroys it. Create the
+`preview` label in the repo first.
 
 ---
 

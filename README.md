@@ -31,7 +31,7 @@ The dashboard streams agent logs in real time and lets you send follow-up prompt
 
 ## What it does today
 
-- **PR preview deployments.** Automatic preview environments via GitHub webhooks. Each repo ships a `preview-config.nix` describing its deployment; tekton builds and runs the container.
+- **PR preview deployments.** Opt-in preview environments via GitHub webhooks: label a PR `preview` to get one. Each repo ships a `preview-config.nix` describing its deployment; tekton builds and runs the container.
 - **Web dashboard.** Create tasks, watch live logs over WebSocket, send follow-up prompts, view preview screenshots.
 - **Voice input and repo auto-detection.** Speak your task, the repo is classified automatically.
 - **Subtask spawning.** Agents can split work into parallel child tasks.

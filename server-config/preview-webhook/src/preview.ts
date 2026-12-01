@@ -16,6 +16,43 @@ export async function readPreviewMeta(slug: string): Promise<PreviewMeta | null>
   }
 }
 
+const PREVIEW_DIR = "/var/lib/preview-deploys";
+
+// preview.sh writes `<slot> <host_ip> <local_ip> <repo> <branch>` to
+// $PREVIEW_DIR/<slug> when it claims a slot.
+export function parseTrackingFile(content: string): { repo: string; branch: string } | null {
+  const [, , , repo, branch] = content.trim().split(/\s+/);
+  return repo && branch ? { repo, branch } : null;
+}
+
+// Finds the live preview for a PR from the tracking files on disk, so it works
+// after a restart and for slugs that were rehashed after a collision.
+export async function findPreviewSlug(
+  repo: string,
+  branch: string,
+  preferred: string,
+  dir: string = PREVIEW_DIR
+): Promise<string | null> {
+  let names: string[];
+  try {
+    // Slugs are [a-z0-9-]; this skips the .meta/.type/.sha side files.
+    names = (await fs.readdir(dir)).filter((n) => /^[a-z0-9-]+$/.test(n));
+  } catch {
+    return null;
+  }
+  // Two PRs can share a head branch, so try this PR's default slug first.
+  names.sort((a, b) => Number(b === preferred) - Number(a === preferred));
+  for (const name of names) {
+    try {
+      const owner = parseTrackingFile(await fs.readFile(`${dir}/${name}`, "utf-8"));
+      if (owner?.repo === repo && owner.branch === branch) return name;
+    } catch {
+      // not a readable tracking file
+    }
+  }
+  return null;
+}
+
 const PREVIEW_BIN = "/run/current-system/sw/bin/preview";
 const MAX_SLUG_LEN = 11; // nixos-container limit (ve-<name> must fit in 15-char IFNAMSIZ)
 
