@@ -13,6 +13,7 @@ import {
   ensurePreviewLinkOnPR,
   listActiveSlugs,
   readPreviewMeta,
+  findPreviewSlug,
 } from "./preview.js";
 
 // Track active preview slugs so we can re-add links on PR body edits
@@ -109,11 +110,13 @@ async function main(): Promise<void> {
     // Decide when the task runs, not now: an earlier event for this PR may
     // still be creating or destroying its preview.
     queue.run(mapKey, async () => {
-      // After a restart slugByPR is empty; fall back to the default slug if
-      // a container with that name is running.
-      const defaultSlug = prToSlug(repoName, prNumber);
-      const existing =
-        slugByPR.get(mapKey) ?? (activePreviews.has(defaultSlug) ? defaultSlug : null);
+      // slugByPR is empty after a restart. Don't assume the default slug is
+      // ours: slugs are truncated, so another repo's PR can have the same one.
+      let existing = slugByPR.get(mapKey) ?? null;
+      if (!existing) {
+        existing = await findPreviewSlug(repo, branch, prToSlug(repoName, prNumber));
+        if (existing) slugByPR.set(mapKey, existing);
+      }
       const action = planAction(event, existing !== null);
       if (action === "ignore") {
         console.log(`[webhook] Nothing to do for ${repo}#${prNumber} ${event.action}`);
