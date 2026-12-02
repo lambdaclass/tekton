@@ -347,7 +347,7 @@ fi
 ROOT_PUBKEY=$(cat /root/.ssh/id_ed25519.pub)
 
 # =============================================================================
-# Step 4: Substitute placeholders and install configs
+# Step 4: Write host.nix and install configs
 # =============================================================================
 header "Step 4: Configure NixOS"
 
@@ -356,22 +356,101 @@ info "Preparing configuration files..."
 TMPDIR=$(mktemp -d)
 trap "rm -rf $TMPDIR" EXIT
 
-# --- configuration.nix ---
-cp "$SERVER_CONFIG/configuration.nix" "$TMPDIR/configuration.nix"
-cfg="$TMPDIR/configuration.nix"
+mkdir -p /var/backups/nixos
+NIXOS_BACKUP=$(mktemp -d "/var/backups/nixos/$(date -u +%Y%m%dT%H%M%SZ)-setup-XXXX")
+for f in configuration.nix host.nix agent-config.nix; do
+    if [[ -f "/etc/nixos/$f" ]]; then
+        cp -a "/etc/nixos/$f" "$NIXOS_BACKUP/$f"
+    fi
+done
+success "Backed up the current /etc/nixos configs to $NIXOS_BACKUP."
 
-sed -i "s|YOUR.SERVER.IP.HERE|$SERVER_IP|g" "$cfg"
-sed -i "s|YOUR.GATEWAY.IP.HERE|$GATEWAY|g" "$cfg"
-sed -i "s|ssh-ed25519 AAAA\.\.\. your-key-here|$SSH_KEY|g" "$cfg"
-sed -i "s|prefixLength = [0-9]*;|prefixLength = $PREFIX_LENGTH;|g" "$cfg"
-sed -i "s|interfaces\.enp3s0|interfaces.$INTERFACE|g" "$cfg"
-sed -i "s|interface = \"enp3s0\"|interface = \"$INTERFACE\"|g" "$cfg"
-sed -i "s|externalInterface = \"enp3s0\"|externalInterface = \"$INTERFACE\"|g" "$cfg"
-sed -i "s|DISK_DEVICE_0|$DISK_DEVICE_0|g" "$cfg"
-sed -i "s|DISK_DEVICE_1|$DISK_DEVICE_1|g" "$cfg"
-sed -i "s|INITRD_KERNEL_MODULES|$INITRD_MODULES|g" "$cfg"
-sed -i "s|dashboard\.YOUR_DOMAIN|dashboard.$DOMAIN|g" "$cfg"
-success "configuration.nix prepared."
+# --- host.nix ---
+# Everything per server. configuration.nix is shared and copied as is; deploys
+# never touch host.nix, so hand edits there (extra root keys, Tailscale,
+# firewall tweaks) survive.
+WRITE_HOST_NIX=y
+if [[ -f /etc/nixos/host.nix ]]; then
+    warn "/etc/nixos/host.nix already exists and may hold hand edits (extra root keys, Tailscale, firewall tweaks)."
+    if confirm "Replace it with freshly detected values? Hand edits are lost (the old file stays in $NIXOS_BACKUP)."; then
+        WRITE_HOST_NIX=y
+    else
+        WRITE_HOST_NIX=n
+        success "Keeping the existing /etc/nixos/host.nix."
+    fi
+fi
+
+if [[ "$WRITE_HOST_NIX" == "y" ]]; then
+    # Values go into Nix strings, so they must be plain.
+    ipv4_re='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+    [[ "$SERVER_IP" =~ $ipv4_re ]] || fatal "Server IP '$SERVER_IP' is not an IPv4 address."
+    [[ "$GATEWAY" =~ $ipv4_re ]] || fatal "Gateway '$GATEWAY' is not an IPv4 address."
+    [[ "$PREFIX_LENGTH" =~ ^[0-9]+$ ]] && (( PREFIX_LENGTH >= 1 && PREFIX_LENGTH <= 32 )) ||
+        fatal "Prefix length '$PREFIX_LENGTH' is not between 1 and 32."
+    [[ "$INTERFACE" =~ ^[A-Za-z0-9_.-]+$ ]] || fatal "Interface name '$INTERFACE' is not valid."
+    for disk in "$DISK_DEVICE_0" "$DISK_DEVICE_1"; do
+        [[ "$disk" =~ ^/dev/[A-Za-z0-9/_-]+$ ]] || fatal "Disk device '$disk' is not valid."
+    done
+    [[ "$INITRD_MODULES" =~ ^\"[A-Za-z0-9_-]+\"(\ \"[A-Za-z0-9_-]+\")*$ ]] ||
+        fatal "Initrd module list '$INITRD_MODULES' is not valid."
+    ssh_key_re='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+=*( [^"\\$]*)?$'
+    [[ "$SSH_KEY" != *$'\n'* && "$SSH_KEY" =~ $ssh_key_re ]] ||
+        fatal "The SSH public key must be a single 'ssh-ed25519 AAAA... comment' line (no quotes, backslashes or \$)."
+    [[ "$DOMAIN" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || fatal "Domain '$DOMAIN' is not valid (lowercase letters, digits, dots and dashes)."
+
+    # stateVersion must stay what the server's state was created with: changing
+    # it can switch the PostgreSQL major and leave Postgres unable to start. New
+    # servers get 24.11, as they always have; a server with PostgreSQL data keeps
+    # the value its current config sets.
+    STATE_VERSION="24.11"
+    if [[ -n "$(ls -A /var/lib/postgresql 2>/dev/null)" ]]; then
+        state_src=/etc/nixos/configuration.nix
+        [[ -f /etc/nixos/host.nix ]] && state_src=/etc/nixos/host.nix
+        mapfile -t state_versions < <(grep -oP '^\s*system\.stateVersion\s*=\s*"\K[0-9]{2}\.[0-9]{2}(?=";)' "$state_src" 2>/dev/null || true)
+        if [[ ${#state_versions[@]} -ne 1 ]]; then
+            fatal "PostgreSQL has data, but $state_src doesn't set system.stateVersion exactly once. Write /etc/nixos/host.nix by hand (see server-config/host.nix.example) and re-run."
+        fi
+        STATE_VERSION="${state_versions[0]}"
+        success "Keeping system.stateVersion = \"$STATE_VERSION\" from $state_src (PostgreSQL has data)."
+    fi
+
+    cat > "$TMPDIR/host.nix" << NIXEOF
+# Host-specific NixOS configuration for this server, imported by
+# configuration.nix. Written by server-setup.sh; deploys never touch it. Hand
+# edits for this server only (Tailscale, firewall tweaks, extra root keys) go
+# here. See server-config/host.nix.example in the repo.
+{ config, lib, pkgs, ... }:
+{
+  boot.loader.grub.devices = [ "$DISK_DEVICE_0" "$DISK_DEVICE_1" ];
+  boot.initrd.availableKernelModules = [ $INITRD_MODULES ];
+
+  networking = {
+    interfaces."$INTERFACE".ipv4.addresses = [{
+      address = "$SERVER_IP";
+      prefixLength = $PREFIX_LENGTH;
+    }];
+
+    defaultGateway = {
+      address = "$GATEWAY";
+      interface = "$INTERFACE";
+    };
+
+    nat.externalInterface = "$INTERFACE";
+  };
+
+  # Every key that may log in as root. Keep them all: dropping one can lock you out.
+  users.users.root.openssh.authorizedKeys.keys = [
+    "$SSH_KEY"
+  ];
+
+  tekton.domain = "$DOMAIN";
+
+  # Never change this on an existing server (see server-config/host.nix.example).
+  system.stateVersion = "$STATE_VERSION";
+}
+NIXEOF
+    success "host.nix prepared."
+fi
 
 # --- agent-config.nix ---
 cp "$SERVER_CONFIG/agent-config.nix" "$TMPDIR/agent-config.nix"
@@ -383,10 +462,13 @@ success "agent-config.nix prepared."
 
 # Install all configs to /etc/nixos/
 info "Installing configuration to /etc/nixos/..."
-cp "$TMPDIR/configuration.nix" /etc/nixos/configuration.nix
+if [[ "$WRITE_HOST_NIX" == "y" ]]; then
+    cp "$TMPDIR/host.nix" /etc/nixos/host.nix
+fi
 cp "$TMPDIR/agent-config.nix" /etc/nixos/agent-config.nix
 
-# Copy safe files directly (no placeholders)
+# Shared files, copied as is (no placeholders)
+cp "$SERVER_CONFIG/configuration.nix" /etc/nixos/configuration.nix
 cp "$SERVER_CONFIG/preview.sh" /etc/nixos/preview.sh
 cp "$SERVER_CONFIG/agent.sh" /etc/nixos/agent.sh
 cp "$SERVER_CONFIG/flake.nix" /etc/nixos/flake.nix

@@ -185,7 +185,7 @@ The `server-setup.sh` script is the main server-side configuration tool. It prom
 1. **Configuration prompts**: domain, GitHub OAuth App credentials, GitHub organization, webhook secret, GitHub App ID and installation ID, allowed repos, SSH public key
 2. **Hardware detection**: auto-detects server IP, gateway, interface, disks, and kernel modules from the running system
 3. **Secret generation**: JWT secret, root SSH key
-4. **NixOS configuration**: substitutes all placeholders in `.nix` config files and installs to `/etc/nixos/`
+4. **NixOS configuration**: backs up the current configs to `/var/backups/nixos/`, writes the server's values to `/etc/nixos/host.nix` (see [Host-specific configuration](#host-specific-configuration-hostnix)), and copies the shared files, `configuration.nix` included, to `/etc/nixos/`. If `host.nix` already exists it's kept unless you choose to replace it.
 5. **Environment files**: writes `dashboard.env`, `preview.env`, and Caddy webhook route
 6. **NixOS rebuild**: runs `nixos-rebuild switch` (handles Caddy hash auto-fix on first build)
 7. **Cloudflare cert permissions**: fixes cert ownership for Caddy
@@ -220,7 +220,7 @@ After making changes to the codebase, use `deploy.sh` to update the server. It p
 ./deploy.sh <server-ip>                    # Deploy everything
 ./deploy.sh <server-ip> dashboard          # Dashboard only (backend + frontend)
 ./deploy.sh <server-ip> webhook            # Preview webhook only
-./deploy.sh <server-ip> nix                # NixOS configs only (nixos-rebuild)
+./deploy.sh <server-ip> nix                # NixOS configs only (build, diff, switch)
 ./deploy.sh <server-ip> nix-agents         # NixOS configs + rebuild agent closure
 ./deploy.sh <server-ip> nix-previews       # NixOS configs + rebuild preview closures
 ```
@@ -237,14 +237,21 @@ After making changes to the codebase, use `deploy.sh` to update the server. It p
 
 - **`dashboard`** — Builds frontend (Node.js) and backend (Rust) from `/opt/src/dashboard/`, deploys to `/opt/dashboard/`, restarts the service
 - **`webhook`** — Copies webhook source to `/opt/preview-webhook/`, runs `npm ci && npm run build`, restarts the service
-- **`nix`** — Copies safe NixOS config files (`agent.sh`, `preview.sh`, `flake.nix`, `nixbld-firewall.nix`; not `configuration.nix` or `agent-config.nix`) to `/etc/nixos/`, runs `nixos-rebuild switch`, and warns if the `tekton-nixbld` firewall chain is missing (see [Isolating preview builds](#isolating-preview-builds))
+- **`nix`** — On a server with `/etc/nixos/host.nix`:
+  1. Backs up the files it's about to replace to `/var/backups/nixos/<timestamp>/`.
+  2. Copies `configuration.nix`, `flake.nix`, `nixbld-firewall.nix`, `agent.sh` and `preview.sh` to `/etc/nixos/`. It never copies `host.nix` or `agent-config.nix`.
+  3. Builds the new system without switching, then prints `nix store diff-closures` against the running one. If the build fails, the backed-up files are put back and nothing changes.
+  4. Asks before switching when run from a terminal (no prompt when stdin isn't a terminal). If you say no, the files are put back. If the built system is the one already running, it doesn't switch.
+  5. Runs `nixos-rebuild switch`.
+
+  On a server without `host.nix` (not [moved to host.nix](#moving-a-server-to-hostnix) yet), it warns, skips `configuration.nix`, copies the other files and runs `nixos-rebuild switch`, as before. Either way it then warns if the `tekton-nixbld` firewall chain is missing (see [Isolating preview builds](#isolating-preview-builds)).
 - **`nix-agents`** — Same as `nix`, plus rebuilds the agent container closure (`agent build`)
 - **`nix-previews`** — Same as `nix`, plus rebuilds the preview closure (`preview build`)
 
 ### Important notes
 
-- **Never scp `configuration.nix` or `agent-config.nix` directly** — the local copies have placeholder values. Either edit on the server or use `server-setup.sh` for a full reconfigure.
-- The deploy script automatically skips both template files.
+- **Per-server changes go in `/etc/nixos/host.nix`** on that server, never in `configuration.nix`: the next `deploy.sh nix` overwrites `configuration.nix`. Changes for every server go in `server-config/configuration.nix` and ship with `deploy.sh nix`.
+- **Never scp `agent-config.nix` directly**: it still has placeholder values, and the deploy script skips it.
 - First Rust build on a fresh server takes a while (downloading crates). Subsequent builds are fast.
 
 ### Migrating from a PAT
@@ -388,7 +395,8 @@ Key points:
   t-XXXXXX.sha                         # Commit SHA of the deployed version
 
 /etc/nixos/
-  configuration.nix                    # Main NixOS config (with real values)
+  configuration.nix                    # Shared NixOS config (copied by deploy.sh as is)
+  host.nix                             # This server's values and hand edits (never deployed)
   agent-config.nix                     # Agent container NixOS config
   agent.sh                             # Agent lifecycle script
   preview-config.nix                   # Default preview container config (Node.js)
@@ -469,7 +477,7 @@ For repo configs, this means a `preview-config.nix` can't read host files outsid
 
 #### Upgrading an existing server
 
-`deploy.sh` copies `nixbld-firewall.nix` to `/etc/nixos`, but it never touches `configuration.nix`, so an existing server has to import the file once by hand. Until it does, previews refuse to build. Run these from your laptop, in order:
+A server [moved to host.nix](#moving-a-server-to-hostnix) gets the import with `configuration.nix` on the next `deploy.sh nix`; nothing to do here. A server that hasn't moved yet keeps its own `configuration.nix`, so it has to import the file once by hand. Until it does, previews refuse to build. Run these from your laptop, in order:
 
 1. Set the server's address:
 
@@ -507,20 +515,92 @@ To undo, restore the backup and rebuild. The chain stays in place until the next
 ssh root@"$SERVER" 'cp /etc/nixos/configuration.nix.bak-nixbld /etc/nixos/configuration.nix && cd /etc/nixos && nixos-rebuild switch'
 ```
 
-### NixOS configuration placeholders
+### Host-specific configuration (host.nix)
 
-Template files in the repo have placeholder values that `server-setup.sh` substitutes with real values during setup. **Never copy them directly to the server.**
+`server-config/configuration.nix` is shared by every server and has no placeholders, so `deploy.sh nix` copies it as is. It imports `/etc/nixos/host.nix`, which holds everything that differs per server and which deploys never touch:
 
-| File | Placeholder | Substituted with |
-|------|-------------|-----------------|
-| `configuration.nix` | `YOUR.SERVER.IP.HERE` | Server IP address |
-| `configuration.nix` | `YOUR.GATEWAY.IP.HERE` | Gateway IP address |
-| `configuration.nix` | `DISK_DEVICE_0`, `DISK_DEVICE_1` | Disk device paths |
-| `configuration.nix` | `INITRD_KERNEL_MODULES` | Initrd kernel modules |
-| `configuration.nix` | `dashboard.YOUR_DOMAIN` | Dashboard domain |
-| `configuration.nix` | `ssh-ed25519 AAAA... your-key-here` | Your SSH public key |
-| `agent-config.nix` | `ssh-ed25519 AAAA... your-key-here` | Your SSH public key |
-| `agent-config.nix` | `ssh-ed25519 AAAA... root-key-here` | Server's root SSH public key |
+| Setting | Notes |
+|---------|-------|
+| `boot.loader.grub.devices`, `boot.initrd.availableKernelModules` | The RAID 1 disks and the initrd modules for the disks and NIC |
+| `networking.interfaces.<if>`, `networking.defaultGateway`, `networking.nat.externalInterface` | Address, prefix length, gateway, and the interface container NAT goes out through |
+| `users.users.root.openssh.authorizedKeys.keys` | Every key that may log in as root |
+| `tekton.domain` | The dashboard is served at `dashboard.<domain>` |
+| `system.stateVersion` | What the server's state was created with. Never change it: it can switch the PostgreSQL major and leave Postgres unable to start |
+| Hand edits | Anything for this server only: Tailscale, firewall tweaks, extra packages |
+
+`server-setup.sh` writes it; `server-config/host.nix.example` shows the shape. The nameservers stay in `configuration.nix`, because the [`tekton-nixbld` chain](#isolating-preview-builds) needs public resolvers. If `host.nix` leaves out a required setting, the build fails with an assertion naming it, so a deploy never switches to a server with no root keys or a defaulted `stateVersion`.
+
+To change something on one server, edit its `/etc/nixos/host.nix` and run `./deploy.sh <server-ip> nix` (or `nixos-rebuild switch` on the server). After a change to keys, network or firewall, check you can still SSH in from a second terminal before closing the first.
+
+`agent-config.nix` still has placeholders (your SSH key and the server's root key), which `server-setup.sh` substitutes; `deploy.sh` never copies it.
+
+### Moving a server to host.nix
+
+Servers set up before `host.nix` existed have one `configuration.nix` with their values filled in, often plus hand edits. `deploy.sh nix` skips `configuration.nix` on them (and warns) until they're moved, once per server. The goal is to change nothing: the new layout must build exactly the system that's running.
+
+Run these from your laptop, on a branch that has `server-config/host.nix.example`.
+
+1. Set the server's address:
+
+   ```bash
+   SERVER=<server-ip>
+   ```
+
+2. Pre-flight (read-only). Check each item before going on:
+
+   ```bash
+   ssh root@"$SERVER" 'hostname; ls -la /etc/nixos /etc/nixos/tekton 2>/dev/null; grep -n "ssh-\|stateVersion" /etc/nixos/*.nix; ls /var/lib/postgresql; nixos-version --json'
+   ```
+
+   - The hostname is `nixos-server`: deploys build `/etc/nixos#nixos-server`.
+   - `/etc/nixos/flake.nix` and `/etc/nixos/flake.lock` exist. Without a lock, every rebuild pulls today's nixos-unstable, so nothing can match what's running. To pin the nixpkgs the server runs, take `nixpkgsRevision` from `nixos-version --json` and run `nix flake lock --override-input nixpkgs github:NixOS/nixpkgs/<rev>` in `/etc/nixos`.
+   - Note every root SSH key line, the `stateVersion`, and the PostgreSQL data directory (`/var/lib/postgresql/<major>`).
+   - If there's a `tekton-services.nix` or an `/etc/nixos/tekton/` directory (the layout from the `feat/update-server-config-2` branch, used on staging), shared settings live in `tekton-services.nix` and the server's values in `configuration.nix`. Hand edits can be in either file.
+   - The live config builds the running system. Both lines this prints must be the same path:
+
+     ```bash
+     ssh root@"$SERVER" 'nix build --no-link --print-out-paths "/etc/nixos#nixosConfigurations.nixos-server.config.system.build.toplevel"; readlink -f /run/current-system'
+     ```
+
+     If they differ, the server is running something other than its files (unapplied edits, or a system built another way, such as without a flake on the staging layout). Find out why before going on.
+
+3. Back up `/etc/nixos` and make a working copy:
+
+   ```bash
+   ssh root@"$SERVER" 'mkdir -p /var/backups/nixos && cp -a /etc/nixos /var/backups/nixos/pre-host-nix && rm -rf /root/nixos-migrate && cp -a /etc/nixos /root/nixos-migrate'
+   ```
+
+   ```bash
+   scp server-config/configuration.nix root@"$SERVER":/root/nixos-migrate/configuration.nix
+   ```
+
+4. Write `/root/nixos-migrate/host.nix` on the server, starting from `server-config/host.nix.example`. Copy the values from the live `configuration.nix`: disks, initrd modules, interface, address, prefix length, gateway, **every** root key, domain and `stateVersion`, all exactly as they are. Then add every hand edit, i.e. anything in the live files that isn't in the template the server was set up from (`git log -p server-config/configuration.nix` helps). On staging that includes Tailscale, `tailscale0` in the trusted interfaces, and the user accounts.
+
+5. Build the working copy and compare:
+
+   ```bash
+   ssh root@"$SERVER" 'cd /root/nixos-migrate && nix build --no-link --print-out-paths ".#nixosConfigurations.nixos-server.config.system.build.toplevel"; readlink -f /run/current-system'
+   ```
+
+   The same path twice means zero behavioral change: go on. If they differ, find every difference before going on. `nix store diff-closures /run/current-system <new-path>` shows package changes, but a config-only change (a firewall rule, a unit's options) shows up there as nothing, so also run `diff -r /run/current-system/etc <new-path>/etc`. Each difference is either a hand edit missing from `host.nix` (add it and rebuild), or a shared change the server never got because it was set up from an older template. Only accept the second kind on purpose.
+
+6. Swap it in, then deploy. With identical paths, the deploy builds, reports that the built system is the one already running, and doesn't switch:
+
+   ```bash
+   ssh root@"$SERVER" 'cp /root/nixos-migrate/configuration.nix /root/nixos-migrate/host.nix /etc/nixos/'
+   ```
+
+   ```bash
+   ./deploy.sh "$SERVER" nix
+   ```
+
+From then on, shared changes ship with `deploy.sh nix`. To undo before anything was switched, put the backup back:
+
+```bash
+ssh root@"$SERVER" 'rm /etc/nixos/host.nix && cp -a /var/backups/nixos/pre-host-nix/. /etc/nixos/'
+```
+
+If a switch already happened, `nixos-rebuild switch --rollback` on the server goes back one generation.
 
 ## Troubleshooting
 

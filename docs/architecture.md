@@ -123,7 +123,8 @@ Browser: https://42.preview.example.com/api/users
 
 | File | Purpose |
 |------|---------|
-| `server-config/configuration.nix` | Host NixOS config (networking, Caddy, PostgreSQL, systemd services) |
+| `server-config/configuration.nix` | Host NixOS config shared by every server (Caddy, PostgreSQL, systemd services); imports `/etc/nixos/host.nix` |
+| `server-config/host.nix.example` | Shape of `/etc/nixos/host.nix`: one server's disks, network, root keys, domain, `stateVersion` and hand edits |
 | `server-config/flake.nix` | Nix flake defining all system configurations |
 | `server-config/agent.sh` | Agent container lifecycle manager (create/destroy/list/ssh) |
 | `server-config/preview.sh` | Preview container lifecycle manager (create/destroy/update/list/logs) |

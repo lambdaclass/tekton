@@ -1,6 +1,6 @@
 # The tekton-nixbld firewall chain, imported by configuration.nix.
-# deploy.sh copies this file to /etc/nixos (it never copies configuration.nix),
-# so changes here reach existing servers on the next `./deploy.sh <server> nix`.
+# deploy.sh copies this file to /etc/nixos, so changes here reach existing
+# servers on the next `./deploy.sh <server> nix`.
 { config, lib, ... }:
 let
   # Like the NixOS firewall itself, leave ip6tables alone when IPv6 is off:

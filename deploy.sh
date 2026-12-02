@@ -6,7 +6,7 @@
 #   ./deploy.sh <server-ip>                    # Deploy everything
 #   ./deploy.sh <server-ip> dashboard          # Dashboard only (backend + frontend)
 #   ./deploy.sh <server-ip> webhook            # Preview webhook only
-#   ./deploy.sh <server-ip> nix                # NixOS configs only (nixos-rebuild)
+#   ./deploy.sh <server-ip> nix                # NixOS configs only (build, diff, switch)
 #   ./deploy.sh <server-ip> nix-agents         # NixOS configs + rebuild agent closure
 #   ./deploy.sh <server-ip> nix-previews       # NixOS configs + rebuild preview closures
 #
@@ -39,7 +39,7 @@ if [[ -z "$SERVER" ]]; then
     echo "  all           Deploy everything (default)"
     echo "  dashboard     Dashboard backend + frontend"
     echo "  webhook       Preview webhook"
-    echo "  nix           NixOS configs (nixos-rebuild switch)"
+    echo "  nix           NixOS configs (build, show the diff, nixos-rebuild switch)"
     echo "  nix-agents    NixOS configs + rebuild agent closure"
     echo "  nix-previews  NixOS configs + rebuild all preview closures"
     exit 1
@@ -212,9 +212,91 @@ deploy_webhook() {
 
 # ── NixOS configs ───────────────────────────────────────────────────────────
 
-deploy_nix() {
-    info "Deploying NixOS configs..."
-    # Copy everything EXCEPT configuration.nix and agent-config.nix (have host-specific placeholders)
+# Runs on the server as `bash -s -- <mode> <args>`. KEY=value lines on stdout are
+# for deploy.sh; everything else goes to stderr.
+#   stage <src>              back up /etc/nixos, copy the new files, build, diff
+#   switch <backup> <system> switch to the staged build
+#   restore <backup>         put the backed-up files back
+NIX_REMOTE=$(cat <<'REMOTE'
+set -euo pipefail
+mode=$1
+# Every file a deploy may change (flake.lock is written by the first build when
+# it's missing). host.nix and agent-config.nix are per server and never copied.
+files=(configuration.nix flake.nix flake.lock nixbld-firewall.nix agent.sh preview.sh)
+deployed=(configuration.nix flake.nix nixbld-firewall.nix agent.sh preview.sh)
+gcroot=/run/tekton-deploy/system
+
+restore() {
+    local backup=$1 f
+    for f in "${files[@]}"; do
+        if [ -e "$backup/$f" ]; then
+            cp -a "$backup/$f" "/etc/nixos/$f"
+        else
+            rm -f "/etc/nixos/$f"
+        fi
+    done
+    rm -f "$gcroot"
+    echo "Restored /etc/nixos from $backup." >&2
+}
+
+case $mode in
+stage)
+    src=$2
+    # Outside /etc/nixos: the flake copies that whole directory into the store.
+    mkdir -p /var/backups/nixos
+    backup=$(mktemp -d "/var/backups/nixos/$(date -u +%Y%m%dT%H%M%SZ)-XXXX")
+    for f in "${files[@]}"; do
+        if [ -e "/etc/nixos/$f" ]; then cp -a "/etc/nixos/$f" "$backup/$f"; fi
+    done
+    echo "BACKUP=$backup"
+    echo "Backed up the current files to $backup." >&2
+    # Any failure from here on puts the old files back.
+    trap 'echo "Staging failed; nothing was switched." >&2; restore "$backup"' ERR
+    if [ ! -e /etc/nixos/flake.lock ]; then
+        echo "WARNING: /etc/nixos/flake.lock is missing, so this build pins whatever nixos-unstable is today." >&2
+    fi
+    for f in "${deployed[@]}"; do cp "$src/server-config/$f" "/etc/nixos/$f"; done
+    mkdir -p "$(dirname "$gcroot")"
+    nix build --out-link "$gcroot" '/etc/nixos#nixosConfigurations.nixos-server.config.system.build.toplevel'
+    new=$(readlink -f "$gcroot")
+    cur=$(readlink -f /run/current-system)
+    trap - ERR
+    echo "SYSTEM=$new"
+    echo "CURRENT=$cur"
+    if [ "$new" = "$cur" ]; then
+        echo "The built system is the one already running." >&2
+    else
+        echo "Changes from the running system (nix store diff-closures):" >&2
+        nix store diff-closures "$cur" "$new" >&2 || echo "(diff-closures failed)" >&2
+    fi
+    ;;
+switch)
+    backup=$2 system=$3
+    if ! nixos-rebuild switch --flake '/etc/nixos#nixos-server'; then
+        echo "nixos-rebuild switch failed. The previous files are in $backup; to roll back:" >&2
+        echo "  cp -a $backup/. /etc/nixos/ && nixos-rebuild switch --flake '/etc/nixos#nixos-server'" >&2
+        exit 1
+    fi
+    rm -f "$gcroot"
+    if [ "$(readlink -f /run/current-system)" != "$system" ]; then
+        echo "WARNING: the running system is not the one that was built and diffed ($system)." >&2
+    fi
+    ;;
+restore)
+    restore "$2"
+    ;;
+esac
+REMOTE
+)
+
+nix_remote() {
+    $SSH "bash -s -- $*" <<<"$NIX_REMOTE"
+}
+
+# Servers that haven't moved to host.nix (docs/deployment-guide.md, "Moving a
+# server to host.nix") keep their hand-maintained configuration.nix.
+deploy_nix_legacy() {
+    info "WARNING: /etc/nixos/host.nix is missing, so configuration.nix is not deployed. Move this server to host.nix: see \"Moving a server to host.nix\" in docs/deployment-guide.md."
     # preview-config.nix and *-preview-config.nix are repo-side templates, not deployed to the server
     $SSH "
         cd ${REMOTE_SRC}/server-config && \
@@ -225,9 +307,48 @@ deploy_nix() {
         done && \
         cd /etc/nixos && nixos-rebuild switch
     "
+}
+
+deploy_nix_staged() {
+    local staged backup system current answer
+    info "Building the new NixOS system before switching..."
+    staged=$(nix_remote stage "${REMOTE_SRC}") || error "NixOS build failed; the server's files were restored and nothing was switched."
+    backup=$(sed -n 's/^BACKUP=//p' <<<"$staged")
+    system=$(sed -n 's/^SYSTEM=//p' <<<"$staged")
+    current=$(sed -n 's/^CURRENT=//p' <<<"$staged")
+    if [[ -z "$system" || -z "$current" ]]; then
+        [[ -z "$backup" ]] || nix_remote restore "$backup" || true
+        error "Could not read the staged build's paths from the server; nothing was switched."
+    fi
+
+    if [[ "$system" == "$current" ]]; then
+        $SSH "rm -f /run/tekton-deploy/system"
+        success "NixOS system unchanged; nothing to switch."
+        return
+    fi
+    if [[ -t 0 ]]; then
+        echo -en "${BOLD}Switch ${SERVER} to this system? [y/N]${NC} "
+        read -r answer
+        if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+            nix_remote restore "$backup"
+            error "Not switched; the server's files were restored."
+        fi
+    fi
+    nix_remote switch "$backup" "$system" || error "NixOS switch failed (previous files: ${backup} on the server)."
+}
+
+deploy_nix() {
+    info "Deploying NixOS configs..."
+    local rc=0
+    $SSH "test -e /etc/nixos/host.nix" || rc=$?
+    case $rc in
+        0) deploy_nix_staged ;;
+        1) deploy_nix_legacy ;;
+        *) error "Could not check /etc/nixos/host.nix on ${SERVER} (exit ${rc})." ;;
+    esac
     success "NixOS configs deployed."
-    # configuration.nix is never copied, so an upgraded server may not import
-    # nixbld-firewall.nix yet; preview.sh refuses to build until the chain is up.
+    # A server that hasn't moved to host.nix may not import nixbld-firewall.nix
+    # yet; preview.sh refuses to build until the chain is up.
     if ! $SSH "iptables -w -C OUTPUT -m owner --gid-owner nixbld -j tekton-nixbld && { [ ! -s /proc/net/if_inet6 ] || ip6tables -w -C OUTPUT -m owner --gid-owner nixbld -j tekton-nixbld; }" 2>/dev/null; then
         info "WARNING: the tekton-nixbld firewall chain is missing, so previews won't build. /etc/nixos/configuration.nix must import ./nixbld-firewall.nix: see \"Upgrading an existing server\" under \"Isolating preview builds\" in docs/deployment-guide.md."
     fi

@@ -295,7 +295,8 @@ tekton/
 │   └── configuration.nix
 └── server-config/                    # Copied to /etc/nixos after install
     ├── flake.nix                     # Nix flake (host + all container configs)
-    ├── configuration.nix             # Host server config
+    ├── configuration.nix             # Host server config, shared by all servers
+    ├── host.nix.example              # Shape of /etc/nixos/host.nix (per-server values)
     ├── agent-config.nix              # Agent container config
     ├── agent.sh                      # Agent lifecycle helper
     ├── preview-config.nix            # Default preview container config (Node.js)
