@@ -7,6 +7,8 @@
 #   ./deploy.sh <server-ip> dashboard          # Dashboard only (backend + frontend)
 #   ./deploy.sh <server-ip> webhook            # Preview webhook only
 #   ./deploy.sh <server-ip> nix                # NixOS configs only (build, diff, switch)
+#
+# Switching NixOS asks for confirmation; without a terminal it needs DEPLOY_YES=1.
 #   ./deploy.sh <server-ip> nix-agents         # NixOS configs + rebuild agent closure
 #   ./deploy.sh <server-ip> nix-previews       # NixOS configs + rebuild preview closures
 #
@@ -267,8 +269,21 @@ stage)
     if [ "$new" = "$cur" ]; then
         echo "The built system is the one already running." >&2
     else
-        echo "Changes from the running system (nix store diff-closures):" >&2
+        echo "Package changes from the running system (nix store diff-closures):" >&2
         nix store diff-closures "$cur" "$new" >&2 || echo "(diff-closures failed)" >&2
+        # diff-closures shows packages, not settings (firewall, pg_hba, SSH):
+        # show what changed in the deployed config files too.
+        echo "Changes to the deployed config files:" >&2
+        for f in configuration.nix flake.nix nixbld-firewall.nix; do
+            old="$backup/$f"
+            [ -e "$old" ] || old=/dev/null
+            diff -u --label "old $f" --label "new $f" "$old" "/etc/nixos/$f" >&2 || true
+        done
+        for f in agent.sh preview.sh; do
+            if [ ! -e "$backup/$f" ] || ! cmp -s "$backup/$f" "/etc/nixos/$f"; then
+                echo "$f changed ($(diff "$backup/$f" "/etc/nixos/$f" 2>/dev/null | grep -c '^[<>]') lines differ)." >&2
+            fi
+        done
     fi
     ;;
 switch)
@@ -285,7 +300,7 @@ switch)
         fi
     elif [ "$rc" -ne 0 ]; then
         echo "nixos-rebuild switch failed and the new system is not active. The previous files are in $backup; to roll back:" >&2
-        echo "  cp -a $backup/. /etc/nixos/ && nixos-rebuild switch --flake '/etc/nixos#nixos-server'" >&2
+        echo "  cp -a $(printf %q "$backup")/. /etc/nixos/ && nixos-rebuild switch --flake '/etc/nixos#nixos-server'" >&2
         exit 1
     else
         echo "WARNING: the running system is not the one that was built and diffed ($system)." >&2
@@ -298,8 +313,11 @@ esac
 REMOTE
 )
 
+# Each argument is quoted for the remote shell, which parses the command line.
 nix_remote() {
-    $SSH "bash -s -- $*" <<<"$NIX_REMOTE"
+    local args
+    args=$(printf '%q ' "$@")
+    $SSH "bash -s -- ${args}" <<<"$NIX_REMOTE"
 }
 
 # Servers that haven't moved to host.nix (docs/deployment-guide.md, "Moving a
@@ -325,8 +343,11 @@ deploy_nix_staged() {
     backup=$(sed -n 's/^BACKUP=//p' <<<"$staged")
     system=$(sed -n 's/^SYSTEM=//p' <<<"$staged")
     current=$(sed -n 's/^CURRENT=//p' <<<"$staged")
-    if [[ -z "$system" || -z "$current" ]]; then
-        [[ -z "$backup" ]] || nix_remote restore "$backup" || true
+    # They go back into remote commands, so accept only the shapes stage prints.
+    local backup_re='^/var/backups/nixos/[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]+$'
+    local store_re='^/nix/store/[a-z0-9]{32}-[A-Za-z0-9._+-]+$'
+    if ! [[ "$backup" =~ $backup_re && "$system" =~ $store_re && "$current" =~ $store_re ]]; then
+        if [[ "$backup" =~ $backup_re ]]; then nix_remote restore "$backup" || true; fi
         error "Could not read the staged build's paths from the server; nothing was switched."
     fi
 
@@ -342,6 +363,10 @@ deploy_nix_staged() {
             nix_remote restore "$backup"
             error "Not switched; the server's files were restored."
         fi
+    elif [[ "${DEPLOY_YES:-}" != 1 ]]; then
+        # Without a terminal nobody saw the changes above, so switching needs an explicit yes.
+        nix_remote restore "$backup"
+        error "Not switched: no terminal to confirm on, and DEPLOY_YES=1 isn't set. Review the changes above and rerun with DEPLOY_YES=1 to switch without a prompt. The server's files were restored."
     fi
     local rc=0
     nix_remote switch "$backup" "$system" || rc=$?

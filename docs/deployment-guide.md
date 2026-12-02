@@ -240,8 +240,8 @@ After making changes to the codebase, use `deploy.sh` to update the server. It p
 - **`nix`** — On a server with `/etc/nixos/host.nix`:
   1. Backs up the files it's about to replace to `/var/backups/nixos/<timestamp>/`.
   2. Copies `configuration.nix`, `flake.nix`, `nixbld-firewall.nix`, `agent.sh` and `preview.sh` to `/etc/nixos/`. It never copies `host.nix` or `agent-config.nix`.
-  3. Builds the new system without switching, then prints `nix store diff-closures` against the running one. If the build fails, the backed-up files are put back and nothing changes.
-  4. Asks before switching when run from a terminal (no prompt when stdin isn't a terminal). If you say no, the files are put back. If the built system is the one already running, it doesn't switch.
+  3. Builds the new system without switching, then prints `nix store diff-closures` against the running one (package changes) and a `diff -u` of the deployed `.nix` files against the backup (setting changes such as firewall, `pg_hba` or SSH, which `diff-closures` doesn't show). If the build fails, the backed-up files are put back and nothing changes.
+  4. Asks before switching. If you say no, the files are put back. Without a terminal there's no prompt, so it doesn't switch unless `DEPLOY_YES=1` is set (`DEPLOY_YES=1 ./deploy.sh <server-ip> nix`); otherwise it puts the files back and fails. If the built system is the one already running, it doesn't switch.
   5. Runs `nixos-rebuild switch`. If the new system went live but a unit failed to start or reload, it warns (check `systemctl --failed` on the server) and carries on; rolling back wouldn't fix that. Only a switch that left the old system running fails the deploy, with the rollback command.
 
   On a server without `host.nix` (not [moved to host.nix](#moving-a-server-to-hostnix) yet), it warns, skips `configuration.nix`, copies the other files and runs `nixos-rebuild switch`, as before. Either way it then warns if the `tekton-nixbld` firewall chain is missing (see [Isolating preview builds](#isolating-preview-builds)).
@@ -530,6 +530,8 @@ ssh root@"$SERVER" 'cp /etc/nixos/configuration.nix.bak-nixbld /etc/nixos/config
 
 `server-setup.sh` writes it for a dedicated server; `server-config/host.nix.example` shows that shape. If `host.nix` leaves out a required setting, the build fails with an assertion naming it (NixOS adds its own for a missing root filesystem or boot loader target), so a deploy never switches to a server with no root keys or a defaulted `stateVersion`.
 
+**Never put secrets in `host.nix`** (or any file in `/etc/nixos`): building the flake copies `/etc/nixos` into the Nix store, which every local user and container can read. Public keys and addresses are fine. Tokens, auth keys and password hashes go in `/var/secrets`, referenced by path (for example `services.tailscale.authKeyFile`).
+
 Lists that both files set keep the order servers had before `host.nix`: `configuration.nix` puts its trusted interfaces (`ve-+`) first, so a `tailscale0` added in `host.nix` comes after them.
 
 To change something on one server, edit its `/etc/nixos/host.nix` and run `./deploy.sh <server-ip> nix` (or `nixos-rebuild switch` on the server). After a change to keys, network or firewall, check you can still SSH in from a second terminal before closing the first.
@@ -589,7 +591,7 @@ Run these from your laptop, on a branch that has `server-config/host.nix.example
    ```
 
    The same path twice means zero behavioral change: go on. If they differ, find every difference before going on. `nix store diff-closures /run/current-system <new-path>` shows package changes, but a config-only change (a firewall rule, a unit's options) shows up there as nothing, so also run `diff -r /run/current-system/etc <new-path>/etc`. Each difference is either a hand edit missing from `host.nix` (add it and rebuild), or a shared change the server never got because it was set up from an older template. Only accept the second kind on purpose. Both servers have some, checked by evaluating their files against this layout:
-   - **Prod**: Postgres trusts `10.100.0.0/24` instead of `/16` (#150 widened it with the container subnet, so containers outside `10.100.0.x` can't reach Postgres there today), and `preview` lacks the `git` and `util-linux` runtime inputs (#199).
+   - **Prod**: Postgres trusts `10.100.0.0/24` instead of `/16`, and `preview` lacks the `git` and `util-linux` runtime inputs (#199). #150 widened the Postgres rule along with the container subnet, so containers outside `10.100.0.x` can't reach Postgres on prod today. Taking `/16` fixes that but also widens access: the rule is `host all all`, and PostgreSQL grants `CONNECT` to `PUBLIC` by default, so any container with any valid database password can reach every database. Decide that on purpose before moving prod; narrowing it (per-database rules, or `REVOKE CONNECT … FROM PUBLIC`) is a separate change.
    - **Staging**: `preview` lacks the `iptables`, `git` and `util-linux` runtime inputs.
 
    With exactly those put back, each server's new layout builds its running system.

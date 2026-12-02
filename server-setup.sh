@@ -418,7 +418,9 @@ if [[ "$WRITE_HOST_NIX" == "y" ]]; then
 # Host-specific NixOS configuration for this server, imported by
 # configuration.nix. Written by server-setup.sh; deploys never touch it. Hand
 # edits for this server only (Tailscale, firewall tweaks, extra root keys) go
-# here. See server-config/host.nix.example in the repo.
+# here. See server-config/host.nix.example in the repo. Never put secrets here:
+# building copies /etc/nixos into the world-readable Nix store; keep them in
+# /var/secrets and reference them by path.
 { config, lib, pkgs, modulesPath, ... }:
 {
   imports = [

@@ -6,6 +6,9 @@
 # disks and RAID, network, root SSH keys, domain, stateVersion, and hand edits
 # such as Tailscale or firewall tweaks.
 #
+# Never put secrets here: building copies /etc/nixos into the world-readable
+# Nix store. Keep tokens and keys in /var/secrets and reference them by path.
+#
 # This example is a Hetzner dedicated server (the layout server-setup.sh
 # writes, on the RAID 1 that initial-install/ creates). The values are not real.
 # A cloud VM instead imports its own hardware-configuration.nix for boot and
