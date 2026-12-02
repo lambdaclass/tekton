@@ -215,7 +215,8 @@ deploy_webhook() {
 # Runs on the server as `bash -s -- <mode> <args>`. KEY=value lines on stdout are
 # for deploy.sh; everything else goes to stderr.
 #   stage <src>              back up /etc/nixos, copy the new files, build, diff
-#   switch <backup> <system> switch to the staged build
+#   switch <backup> <system> switch to the staged build; exits 3 if the new
+#                            system went live but some units failed
 #   restore <backup>         put the backed-up files back
 NIX_REMOTE=$(cat <<'REMOTE'
 set -euo pipefail
@@ -272,13 +273,21 @@ stage)
     ;;
 switch)
     backup=$2 system=$3
-    if ! nixos-rebuild switch --flake '/etc/nixos#nixos-server'; then
-        echo "nixos-rebuild switch failed. The previous files are in $backup; to roll back:" >&2
+    rc=0
+    nixos-rebuild switch --flake '/etc/nixos#nixos-server' || rc=$?
+    rm -f "$gcroot"
+    # switch-to-configuration also fails when the new system is active but a
+    # unit failed to start or reload; rolling back is the wrong advice then.
+    if [ "$(readlink -f /run/current-system)" = "$system" ]; then
+        if [ "$rc" -ne 0 ]; then
+            echo "The new system is active, but nixos-rebuild switch exited $rc: some units failed to start or reload (see above). Check them with: systemctl --failed" >&2
+            exit 3
+        fi
+    elif [ "$rc" -ne 0 ]; then
+        echo "nixos-rebuild switch failed and the new system is not active. The previous files are in $backup; to roll back:" >&2
         echo "  cp -a $backup/. /etc/nixos/ && nixos-rebuild switch --flake '/etc/nixos#nixos-server'" >&2
         exit 1
-    fi
-    rm -f "$gcroot"
-    if [ "$(readlink -f /run/current-system)" != "$system" ]; then
+    else
         echo "WARNING: the running system is not the one that was built and diffed ($system)." >&2
     fi
     ;;
@@ -334,7 +343,13 @@ deploy_nix_staged() {
             error "Not switched; the server's files were restored."
         fi
     fi
-    nix_remote switch "$backup" "$system" || error "NixOS switch failed (previous files: ${backup} on the server)."
+    local rc=0
+    nix_remote switch "$backup" "$system" || rc=$?
+    case $rc in
+        0) ;;
+        3) info "WARNING: switched to the new system, but some units failed to start or reload. Check them on the server with: systemctl --failed" ;;
+        *) error "NixOS switch failed (previous files: ${backup} on the server)." ;;
+    esac
 }
 
 deploy_nix() {

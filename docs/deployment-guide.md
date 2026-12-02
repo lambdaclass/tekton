@@ -242,7 +242,7 @@ After making changes to the codebase, use `deploy.sh` to update the server. It p
   2. Copies `configuration.nix`, `flake.nix`, `nixbld-firewall.nix`, `agent.sh` and `preview.sh` to `/etc/nixos/`. It never copies `host.nix` or `agent-config.nix`.
   3. Builds the new system without switching, then prints `nix store diff-closures` against the running one. If the build fails, the backed-up files are put back and nothing changes.
   4. Asks before switching when run from a terminal (no prompt when stdin isn't a terminal). If you say no, the files are put back. If the built system is the one already running, it doesn't switch.
-  5. Runs `nixos-rebuild switch`.
+  5. Runs `nixos-rebuild switch`. If the new system went live but a unit failed to start or reload, it warns (check `systemctl --failed` on the server) and carries on; rolling back wouldn't fix that. Only a switch that left the old system running fails the deploy, with the rollback command.
 
   On a server without `host.nix` (not [moved to host.nix](#moving-a-server-to-hostnix) yet), it warns, skips `configuration.nix`, copies the other files and runs `nixos-rebuild switch`, as before. Either way it then warns if the `tekton-nixbld` firewall chain is missing (see [Isolating preview builds](#isolating-preview-builds)).
 - **`nix-agents`** — Same as `nix`, plus rebuilds the agent container closure (`agent build`)
