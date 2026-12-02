@@ -1,19 +1,53 @@
 # Host-specific NixOS configuration, imported by configuration.nix.
 #
 # Lives at /etc/nixos/host.nix on each server. server-setup.sh writes it once;
-# deploy.sh never copies or overwrites it. Anything that only applies to this
-# server goes here: hardware, network, root SSH keys, domain, stateVersion, and
-# hand edits such as Tailscale or firewall tweaks.
+# deploy.sh never copies or overwrites it. configuration.nix holds only the
+# tekton services, so everything about the machine goes here: boot loader,
+# disks and RAID, network, root SSH keys, domain, stateVersion, and hand edits
+# such as Tailscale or firewall tweaks.
 #
-# This file is an example: the values below are not real.
-{ config, lib, pkgs, ... }:
+# This example is a Hetzner dedicated server (the layout server-setup.sh
+# writes, on the RAID 1 that initial-install/ creates). The values are not real.
+# A cloud VM instead imports its own hardware-configuration.nix for boot and
+# disks, and usually leaves the network to DHCP; see "Host-specific
+# configuration" in docs/deployment-guide.md.
+{ config, lib, pkgs, modulesPath, ... }:
 {
-  # The two RAID 1 disks (both get GRUB) and the kernel modules the initrd needs
-  # to reach them and the NIC.
-  boot.loader.grub.devices = [ "/dev/nvme0n1" "/dev/nvme1n1" ];
+  imports = [
+    (modulesPath + "/installer/scan/not-detected.nix")
+  ];
+
+  # BIOS GRUB on both RAID 1 disks, and the kernel modules the initrd needs to
+  # reach the disks and the NIC.
+  boot.loader.grub = {
+    enable = true;
+    efiSupport = false;
+    devices = [ "/dev/nvme0n1" "/dev/nvme1n1" ];
+  };
   boot.initrd.availableKernelModules = [ "nvme" "igb" ];
 
+  boot.swraid = {
+    enable = true;
+    mdadmConf = "MAILADDR root";
+  };
+
+  fileSystems."/" = {
+    device = "/dev/md/root";
+    fsType = "ext4";
+  };
+
+  fileSystems."/boot" = {
+    device = "/dev/md/boot";
+    fsType = "ext4";
+  };
+
   networking = {
+    useDHCP = false;
+
+    # Must be public: nixbld-firewall.nix rejects builds' traffic to loopback
+    # and private addresses.
+    nameservers = [ "1.1.1.1" "1.0.0.1" ];
+
     interfaces.enp3s0.ipv4.addresses = [{
       address = "203.0.113.10";
       prefixLength = 26;

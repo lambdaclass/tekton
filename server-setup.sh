@@ -419,12 +419,43 @@ if [[ "$WRITE_HOST_NIX" == "y" ]]; then
 # configuration.nix. Written by server-setup.sh; deploys never touch it. Hand
 # edits for this server only (Tailscale, firewall tweaks, extra root keys) go
 # here. See server-config/host.nix.example in the repo.
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, modulesPath, ... }:
 {
-  boot.loader.grub.devices = [ "$DISK_DEVICE_0" "$DISK_DEVICE_1" ];
+  imports = [
+    (modulesPath + "/installer/scan/not-detected.nix")
+  ];
+
+  # Hetzner dedicated server: BIOS GRUB on both disks of the RAID 1 that
+  # initial-install/disk-config.nix creates.
+  boot.loader.grub = {
+    enable = true;
+    efiSupport = false;
+    devices = [ "$DISK_DEVICE_0" "$DISK_DEVICE_1" ];
+  };
   boot.initrd.availableKernelModules = [ $INITRD_MODULES ];
 
+  boot.swraid = {
+    enable = true;
+    mdadmConf = "MAILADDR root";
+  };
+
+  fileSystems."/" = {
+    device = "/dev/md/root";
+    fsType = "ext4";
+  };
+
+  fileSystems."/boot" = {
+    device = "/dev/md/boot";
+    fsType = "ext4";
+  };
+
   networking = {
+    useDHCP = false;
+
+    # Must be public: nixbld-firewall.nix rejects builds' traffic to loopback
+    # and private addresses.
+    nameservers = [ "1.1.1.1" "1.0.0.1" ];
+
     interfaces."$INTERFACE".ipv4.addresses = [{
       address = "$SERVER_IP";
       prefixLength = $PREFIX_LENGTH;

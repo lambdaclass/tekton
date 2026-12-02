@@ -1,14 +1,15 @@
-# Main NixOS configuration for Hetzner server with nspawn agent containers.
+# Tekton services for the host: agent and preview containers, Caddy,
+# PostgreSQL, the dashboard and the preview webhook.
 #
 # This file is shared by every server and has no placeholders: deploy.sh copies
-# it to /etc/nixos as is. Everything that differs per server (disks, network,
-# root SSH keys, domain, stateVersion, hand edits such as Tailscale or firewall
-# tweaks) lives in /etc/nixos/host.nix, which deploys never touch. See
-# host.nix.example and "Host-specific configuration" in docs/deployment-guide.md.
-{ config, options, lib, pkgs, modulesPath, ... }:
+# it to /etc/nixos as is. It holds no hardware. Everything that differs per
+# server (boot loader, disks and RAID, network, root SSH keys, domain,
+# stateVersion, hand edits such as Tailscale or firewall tweaks) lives in
+# /etc/nixos/host.nix, which deploys never touch. See host.nix.example and
+# "Host-specific configuration" in docs/deployment-guide.md.
+{ config, options, lib, pkgs, ... }:
 {
   imports = [
-    (modulesPath + "/installer/scan/not-detected.nix")
     # Keeps Nix builds of untrusted preview configs off local services.
     ./nixbld-firewall.nix
     ./host.nix
@@ -21,25 +22,18 @@
   };
 
   config = {
-    # host.nix must set these. A missing one would boot a server with no network,
-    # no root login, or a defaulted stateVersion (which can switch the
-    # PostgreSQL major and leave Postgres unable to start).
+    # host.nix must set these. A missing one would leave containers without
+    # NAT, root without a login, or a defaulted stateVersion (which can switch
+    # the PostgreSQL major and leave Postgres unable to start). NixOS itself
+    # refuses a config with no root filesystem or no boot loader target.
     assertions = [
       {
         assertion = options.system.stateVersion.highestPrio < (lib.mkOptionDefault { }).priority;
         message = "host.nix must set system.stateVersion to the server's original value.";
       }
       {
-        assertion = config.boot.loader.grub.devices != [ ];
-        message = "host.nix must set boot.loader.grub.devices.";
-      }
-      {
         assertion = config.networking.nat.externalInterface != null;
         message = "host.nix must set networking.nat.externalInterface.";
-      }
-      {
-        assertion = config.networking.defaultGateway != null;
-        message = "host.nix must set networking.defaultGateway.";
       }
       {
         assertion = config.users.users.root.openssh.authorizedKeys.keys != [ ];
@@ -47,36 +41,10 @@
       }
     ];
 
-    # Boot configuration (the GRUB devices are in host.nix)
-    boot.loader.grub = {
-      enable = true;
-      efiSupport = false;
-    };
-
-    boot.swraid = {
-      enable = true;
-      mdadmConf = "MAILADDR root";
-    };
-
-    # Filesystems (created by disko during initial install)
-    fileSystems."/" = {
-      device = "/dev/md/root";
-      fsType = "ext4";
-    };
-
-    fileSystems."/boot" = {
-      device = "/dev/md/boot";
-      fsType = "ext4";
-    };
-
-    # Network configuration (addresses and gateway are in host.nix)
+    # Interfaces, addresses, gateway and nameservers are in host.nix.
     networking = {
+      # deploy.sh builds /etc/nixos#nixos-server.
       hostName = "nixos-server";
-      useDHCP = false;
-
-      # Shared, not per host: nixbld-firewall.nix rejects builds' traffic to
-      # loopback and private addresses, so the resolvers must be public.
-      nameservers = [ "1.1.1.1" "1.0.0.1" ];
 
       # Enable NAT for agent containers (ve-+ matches all container veth interfaces).
       # host.nix sets externalInterface.
@@ -169,7 +137,9 @@
     networking.firewall.allowedTCPPorts = [ 80 443 ];
 
     # Trust container veth interfaces (allows containers to reach host PostgreSQL, etc.)
-    networking.firewall.trustedInterfaces = [ "ve-+" ];
+    # mkBefore keeps them first, so interfaces a host.nix adds (tailscale0) come
+    # after them, the order servers had before host.nix.
+    networking.firewall.trustedInterfaces = lib.mkBefore [ "ve-+" ];
 
     # Dashboard service
     systemd.services.dashboard = {
