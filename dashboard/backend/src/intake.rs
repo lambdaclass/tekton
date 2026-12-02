@@ -470,8 +470,9 @@ async fn poll_all_sources(config: &Arc<Config>, db: &PgPool) -> Result<(), AppEr
     Ok(())
 }
 
-/// Poll a single source: fetch external issues, deduplicate, insert new ones as `backlog`.
-/// No tasks are spawned here — that happens in `process_pending_issues()`.
+/// Poll a single source: fetch external issues, deduplicate, insert new ones as `backlog`,
+/// or as `pending` when the source auto-launches. No tasks are spawned here — that happens
+/// in `process_pending_issues()`.
 async fn poll_source(config: &Config, db: &PgPool, source: &IntakeSource) -> Result<(), AppError> {
     let poll_start = std::time::Instant::now();
 
@@ -513,16 +514,20 @@ async fn poll_source(config: &Config, db: &PgPool, source: &IntakeSource) -> Res
         .collect();
 
     let issues_skipped = issues_found - new_issues.len() as i32;
+    let status = if source.auto_launch {
+        "pending"
+    } else {
+        "backlog"
+    };
 
     for issue in &new_issues {
         let prompt = build_prompt(source, issue);
 
-        // Insert intake_issue as backlog with pre-built prompt
         sqlx::query(
             "INSERT INTO intake_issues \
              (source_id, external_id, external_url, external_title, \
               external_body, external_labels, external_updated_at, status, prompt) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, 'backlog', $8)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8, $9)",
         )
         .bind(source.id)
         .bind(&issue.id)
@@ -531,6 +536,7 @@ async fn poll_source(config: &Config, db: &PgPool, source: &IntakeSource) -> Res
         .bind(&issue.body)
         .bind(&issue.labels)
         .bind(&issue.updated_at)
+        .bind(status)
         .bind(&prompt)
         .execute(db)
         .await?;

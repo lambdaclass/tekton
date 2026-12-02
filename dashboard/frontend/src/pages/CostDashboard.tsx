@@ -255,7 +255,7 @@ function CostByUserTable({ days }: { days: number }) {
             <table className="w-full text-sm tabular-nums">
               <thead>
                 <tr className="border-b text-left text-xs uppercase tracking-wider text-muted-foreground">
-                  <th className="pb-2 pr-4 font-medium">User</th>
+                  <th className="pb-2 pr-4 font-medium">User or Intake Source</th>
                   <th className="pb-2 pr-4 font-medium text-right">Input Tokens</th>
                   <th className="pb-2 pr-4 font-medium text-right">Output Tokens</th>
                   <th className="pb-2 pr-4 font-medium text-right">Cost</th>

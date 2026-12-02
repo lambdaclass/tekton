@@ -10,7 +10,7 @@ use crate::models::{
 
 pub(crate) const SOURCE_COLUMNS: &str = "id, name, provider, enabled, config, target_repo, \
      target_base_branch, label_filter, prompt_template, run_as_user, \
-     poll_interval_secs, max_concurrent_tasks, max_tasks_per_poll, \
+     poll_interval_secs, max_concurrent_tasks, max_tasks_per_poll, auto_launch, \
      slack_channel_id, slack_bot_token_encrypted IS NOT NULL AS has_slack_token, \
      created_by, \
      TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI:SS') as created_at, \
@@ -108,8 +108,8 @@ pub async fn create_source(
          (name, provider, config, target_repo, target_base_branch, \
           label_filter, prompt_template, run_as_user, poll_interval_secs, \
           max_concurrent_tasks, max_tasks_per_poll, created_by, \
-          slack_channel_id, slack_bot_token_encrypted) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+          slack_channel_id, slack_bot_token_encrypted, auto_launch) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          RETURNING {SOURCE_COLUMNS}"
     ))
     .bind(&req.name)
@@ -126,6 +126,7 @@ pub async fn create_source(
     .bind(&admin.0.sub)
     .bind(slack_channel)
     .bind(&slack_token)
+    .bind(req.auto_launch.unwrap_or(false))
     .fetch_one(&state.db)
     .await?;
 
@@ -239,6 +240,10 @@ pub async fn update_source(
         sets.push(format!("max_tasks_per_poll = ${param_idx}"));
         param_idx += 1;
     }
+    if req.auto_launch.is_some() {
+        sets.push(format!("auto_launch = ${param_idx}"));
+        param_idx += 1;
+    }
     if slack_off {
         sets.push("slack_channel_id = NULL, slack_bot_token_encrypted = NULL".into());
     }
@@ -296,6 +301,9 @@ pub async fn update_source(
     }
     if let Some(max_tasks_per_poll) = req.max_tasks_per_poll {
         query = query.bind(max_tasks_per_poll);
+    }
+    if let Some(auto_launch) = req.auto_launch {
+        query = query.bind(auto_launch);
     }
     if let Some(channel) = slack_channel {
         query = query.bind(channel);

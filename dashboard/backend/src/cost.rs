@@ -64,7 +64,8 @@ pub async fn cost_summary(
 }
 
 /// GET /api/admin/cost/by-user?days={n}
-/// Aggregated cost per user using real cost from Claude CLI.
+/// Aggregated cost per user using real cost from Claude CLI. Intake tasks are
+/// grouped by their source, not under the source's `run_as_user`.
 pub async fn cost_by_user(
     _admin: AdminUser,
     State(state): State<crate::AppState>,
@@ -74,14 +75,19 @@ pub async fn cost_by_user(
 
     let rows = sqlx::query_as::<_, CostSummaryRow>(
         "SELECT \
-            COALESCE(created_by, 'unknown') as group_key, \
-            COALESCE(SUM(total_input_tokens), 0)::BIGINT as total_input_tokens, \
-            COALESCE(SUM(total_output_tokens), 0)::BIGINT as total_output_tokens, \
-            COALESCE(SUM(compute_seconds), 0)::BIGINT as total_compute_seconds, \
-            COALESCE(SUM(total_cost_usd), 0)::DOUBLE PRECISION as cost_usd \
-         FROM tasks \
-         WHERE created_at >= NOW() - ($1 || ' days')::INTERVAL \
-         GROUP BY created_by \
+            CASE WHEN t.source_type LIKE 'intake\\_%' \
+                 THEN COALESCE('intake: ' || s.name || ' (#' || s.id || ')', \
+                               'intake: deleted source') \
+                 ELSE COALESCE(t.created_by, 'unknown') END as group_key, \
+            COALESCE(SUM(t.total_input_tokens), 0)::BIGINT as total_input_tokens, \
+            COALESCE(SUM(t.total_output_tokens), 0)::BIGINT as total_output_tokens, \
+            COALESCE(SUM(t.compute_seconds), 0)::BIGINT as total_compute_seconds, \
+            COALESCE(SUM(t.total_cost_usd), 0)::DOUBLE PRECISION as cost_usd \
+         FROM tasks t \
+         LEFT JOIN intake_issues i ON i.id = t.intake_issue_id \
+         LEFT JOIN intake_sources s ON s.id = i.source_id \
+         WHERE t.created_at >= NOW() - ($1 || ' days')::INTERVAL \
+         GROUP BY 1 \
          ORDER BY cost_usd DESC",
     )
     .bind(days.to_string())
@@ -390,11 +396,13 @@ async fn load_budget(
     Ok(budget)
 }
 
+/// Intake tasks don't count: they run on the global key, not this person's.
 async fn current_month_cost_for_user(db: &PgPool, github_login: &str) -> Result<f64, AppError> {
     let row: (f64,) = sqlx::query_as(
         "SELECT COALESCE(SUM(total_cost_usd), 0)::DOUBLE PRECISION \
          FROM tasks \
          WHERE created_by = $1 \
+           AND COALESCE(source_type, '') NOT LIKE 'intake\\_%' \
            AND created_at >= DATE_TRUNC('month', NOW())",
     )
     .bind(github_login)

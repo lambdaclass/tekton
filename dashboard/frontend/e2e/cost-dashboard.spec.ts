@@ -33,6 +33,8 @@ test.describe('Cost Dashboard', () => {
     await expect(page.getByText('Cost by User')).toBeVisible();
     await expect(page.getByRole('cell', { name: 'testadmin' }).first()).toBeVisible();
     await expect(page.getByRole('cell', { name: 'testmember' }).first()).toBeVisible();
+    // Intake spend gets a row per source rather than going under the run_as_user
+    await expect(page.getByRole('cell', { name: /^intake: GitHub Bugs \(#\d+\)$/ })).toBeVisible();
   });
 
   test('Cost by Repository table renders with seeded data', async ({ adminPage: page }) => {
