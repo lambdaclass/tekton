@@ -588,7 +588,11 @@ Run these from your laptop, on a branch that has `server-config/host.nix.example
    ssh root@"$SERVER" 'cd /root/nixos-migrate && nix build --no-link --print-out-paths ".#nixosConfigurations.nixos-server.config.system.build.toplevel"; readlink -f /run/current-system'
    ```
 
-   The same path twice means zero behavioral change: go on. If they differ, find every difference before going on. `nix store diff-closures /run/current-system <new-path>` shows package changes, but a config-only change (a firewall rule, a unit's options) shows up there as nothing, so also run `diff -r /run/current-system/etc <new-path>/etc`. Each difference is either a hand edit missing from `host.nix` (add it and rebuild), or a shared change the server never got because it was set up from an older template. Only accept the second kind on purpose. Staging has one of those: its `preview` command lacks the `git` and `util-linux` runtime inputs that `configuration.nix` now has, so on staging the new path differs from the running one by exactly that.
+   The same path twice means zero behavioral change: go on. If they differ, find every difference before going on. `nix store diff-closures /run/current-system <new-path>` shows package changes, but a config-only change (a firewall rule, a unit's options) shows up there as nothing, so also run `diff -r /run/current-system/etc <new-path>/etc`. Each difference is either a hand edit missing from `host.nix` (add it and rebuild), or a shared change the server never got because it was set up from an older template. Only accept the second kind on purpose. Both servers have some, checked by evaluating their files against this layout:
+   - **Prod**: Postgres trusts `10.100.0.0/24` instead of `/16` (#150 widened it with the container subnet, so containers outside `10.100.0.x` can't reach Postgres there today), and `preview` lacks the `git` and `util-linux` runtime inputs (#199).
+   - **Staging**: `preview` lacks the `iptables`, `git` and `util-linux` runtime inputs.
+
+   With exactly those put back, each server's new layout builds its running system.
 
 6. Swap it in, then deploy. With identical paths, the deploy builds, reports that the built system is the one already running, and doesn't switch:
 
