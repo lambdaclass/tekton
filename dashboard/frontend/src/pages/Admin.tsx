@@ -1429,7 +1429,9 @@ function IntakeSourceDialog({
             <p className="text-xs text-muted-foreground">
               New issues skip the backlog and start as soon as a slot is free, without anyone
               moving them to Pending. The issue's text becomes the agent's prompt with no one
-              reviewing it first, so use a label filter only trusted people can apply.
+              reviewing it first, so use a label filter only trusted people can apply. On a new
+              source, open issues that already match launch too, a few per poll, and there is no
+              spending cap beyond the concurrency limit.
             </p>
           </div>
           <div className="space-y-2">
