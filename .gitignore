@@ -13,3 +13,6 @@ test-results/
 server-config/preview-webhook/dist
 server-config/preview-webhook/dist-test
 server-config/preview-webhook/node_modules
+
+# Per-server NixOS config (lives at /etc/nixos/host.nix on the server)
+server-config/host.nix

@@ -1,6 +1,6 @@
 # The tekton-nixbld firewall chain, imported by configuration.nix.
-# deploy.sh copies this file to /etc/nixos (it never copies configuration.nix),
-# so changes here reach existing servers on the next `./deploy.sh <server> nix`.
+# deploy.sh copies this file to /etc/nixos, so changes here reach existing
+# servers on the next `./deploy.sh <server> nix`.
 { config, lib, ... }:
 let
   # Like the NixOS firewall itself, leave ip6tables alone when IPv6 is off:
@@ -18,7 +18,7 @@ in
   # (/internal/secrets, /internal/token and Caddy's admin API trust it), the
   # containers, and private and metadata addresses (also through NAT64, which
   # maps IPv4 into 64:ff9b::/96 and 64:ff9b:1::/48). There's no DNS exception:
-  # configuration.nix pins public resolvers. preview.sh refuses to build
+  # servers use public resolvers (host.nix). preview.sh refuses to build
   # without this chain.
   #
   # Each iptables-restore batch replaces the chain's rules in one nf_tables
