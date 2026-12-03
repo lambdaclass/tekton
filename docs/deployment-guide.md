@@ -583,7 +583,7 @@ Run these from your laptop, on a branch that has `server-config/host.nix.example
    - **A server set up from the template** (dedicated, RAID 1): start from `server-config/host.nix.example` and copy the values from the live `configuration.nix`: boot loader, disks, initrd modules, RAID, filesystems, interface, address, prefix length, gateway, nameservers, **every** root key, domain and `stateVersion`, all exactly as they are.
    - **The staging layout**: keep `hardware-configuration.nix` and import it from `host.nix` (`imports = [ ./hardware-configuration.nix ];`). Then add the NAT interface, **every** root key, the domain and `stateVersion`.
 
-   Then add every hand edit, i.e. anything in the live files that isn't in the template the server was set up from (`git log -p server-config/configuration.nix` helps). On staging that's Tailscale, `tailscale0` in the trusted interfaces, `services.openssh.openFirewall = false`, the `admin` and `app` users with their sudo rule, and #176's Prometheus block until #176 lands.
+   Then add every hand edit, i.e. anything in the live files that isn't in the template the server was set up from (`git log -p server-config/configuration.nix` helps). On staging that's Tailscale, `tailscale0` in the trusted interfaces, `services.openssh.openFirewall = false`, and the `admin` and `app` users with their sudo rule. Leave out `services.prometheus`: `configuration.nix` has it, and a second copy in `host.nix` lists the `node` scrape job twice.
 
 5. Build the working copy and compare:
 
