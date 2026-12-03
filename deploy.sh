@@ -215,11 +215,15 @@ deploy_webhook() {
 # ── NixOS configs ───────────────────────────────────────────────────────────
 
 # Runs on the server as `bash -s -- <mode> <args>`. KEY=value lines on stdout are
-# for deploy.sh; everything else goes to stderr.
-#   stage <src>              back up /etc/nixos, copy the new files, build, diff
-#   switch <backup> <system> switch to the staged build; exits 3 if the new
-#                            system went live but some units failed
-#   restore <backup>         put the backed-up files back
+# for deploy.sh; everything else goes to stderr. Staging never touches
+# /etc/nixos: it builds from a copy, so an interrupted deploy leaves the server
+# as it was.
+#   stage <src>              copy /etc/nixos to a staging dir, put the new
+#                            files there, build, diff against /etc/nixos
+#   switch <stage> <system>  install the staged files and activate exactly the
+#                            staged build; exits 3 if the new system went live
+#                            but some units failed
+#   discard <stage>          drop a staging dir that won't be switched to
 NIX_REMOTE=$(cat <<'REMOTE'
 set -euo pipefail
 mode=$1
@@ -227,43 +231,27 @@ mode=$1
 # it's missing). host.nix and agent-config.nix are per server and never copied.
 files=(configuration.nix flake.nix flake.lock nixbld-firewall.nix agent.sh preview.sh)
 deployed=(configuration.nix flake.nix nixbld-firewall.nix agent.sh preview.sh)
-gcroot=/run/tekton-deploy/system
-
-restore() {
-    local backup=$1 f
-    for f in "${files[@]}"; do
-        if [ -e "$backup/$f" ]; then
-            cp -a "$backup/$f" "/etc/nixos/$f"
-        else
-            rm -f "/etc/nixos/$f"
-        fi
-    done
-    rm -f "$gcroot"
-    echo "Restored /etc/nixos from $backup." >&2
-}
+profile=/nix/var/nix/profiles/system
 
 case $mode in
 stage)
     src=$2
-    # Outside /etc/nixos: the flake copies that whole directory into the store.
-    mkdir -p /var/backups/nixos
-    backup=$(mktemp -d "/var/backups/nixos/$(date -u +%Y%m%dT%H%M%SZ)-XXXX")
-    for f in "${files[@]}"; do
-        if [ -e "/etc/nixos/$f" ]; then cp -a "/etc/nixos/$f" "$backup/$f"; fi
-    done
-    echo "BACKUP=$backup"
-    echo "Backed up the current files to $backup." >&2
-    # Any failure from here on puts the old files back.
-    trap 'echo "Staging failed; nothing was switched." >&2; restore "$backup"' ERR
-    if [ ! -e /etc/nixos/flake.lock ]; then
+    mkdir -p /run/tekton-deploy
+    # Staging dirs left by interrupted deploys hold a GC root; /run is cleared
+    # on boot, and anything a day old is dropped here.
+    find /run/tekton-deploy -maxdepth 1 -name 'stage-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+    stage=$(mktemp -d /run/tekton-deploy/stage-XXXXXX)
+    trap 'echo "Staging failed; nothing was changed." >&2; rm -rf "$stage" "$stage.system"' ERR
+    cp -a /etc/nixos/. "$stage/"
+    if [ ! -e "$stage/flake.lock" ]; then
         echo "WARNING: /etc/nixos/flake.lock is missing, so this build pins whatever nixos-unstable is today." >&2
     fi
-    for f in "${deployed[@]}"; do cp "$src/server-config/$f" "/etc/nixos/$f"; done
-    mkdir -p "$(dirname "$gcroot")"
-    nix build --out-link "$gcroot" '/etc/nixos#nixosConfigurations.nixos-server.config.system.build.toplevel'
-    new=$(readlink -f "$gcroot")
+    for f in "${deployed[@]}"; do cp "$src/server-config/$f" "$stage/$f"; done
+    nix build --out-link "$stage.system" "$stage#nixosConfigurations.nixos-server.config.system.build.toplevel"
+    new=$(readlink -f "$stage.system")
     cur=$(readlink -f /run/current-system)
     trap - ERR
+    echo "STAGE=$stage"
     echo "SYSTEM=$new"
     echo "CURRENT=$cur"
     if [ "$new" = "$cur" ]; then
@@ -275,39 +263,76 @@ stage)
         # show what changed in the deployed config files too.
         echo "Changes to the deployed config files:" >&2
         for f in configuration.nix flake.nix nixbld-firewall.nix; do
-            old="$backup/$f"
+            old="/etc/nixos/$f"
             [ -e "$old" ] || old=/dev/null
-            diff -u --label "old $f" --label "new $f" "$old" "/etc/nixos/$f" >&2 || true
+            diff -u --label "old $f" --label "new $f" "$old" "$stage/$f" >&2 || true
         done
         for f in agent.sh preview.sh; do
-            if [ ! -e "$backup/$f" ] || ! cmp -s "$backup/$f" "/etc/nixos/$f"; then
-                echo "$f changed ($(diff "$backup/$f" "/etc/nixos/$f" 2>/dev/null | grep -c '^[<>]') lines differ)." >&2
+            if [ ! -e "/etc/nixos/$f" ] || ! cmp -s "/etc/nixos/$f" "$stage/$f"; then
+                echo "$f changed ($(diff "/etc/nixos/$f" "$stage/$f" 2>/dev/null | grep -c '^[<>]') lines differ)." >&2
             fi
         done
     fi
     ;;
 switch)
-    backup=$2 system=$3
+    stage=$2 system=$3
+    if [ "$(readlink -f "$stage.system")" != "$system" ]; then
+        echo "The staged build at $stage is not $system; nothing was switched." >&2
+        exit 1
+    fi
+    # The build used a copy of /etc/nixos. If a file this deploy doesn't
+    # replace (host.nix, say) changed since, the files on disk would no longer
+    # describe the system being activated.
+    excludes=()
+    for f in "${files[@]}"; do excludes+=(--exclude="$f"); done
+    if ! diff -rq --no-dereference "${excludes[@]}" /etc/nixos "$stage" >&2; then
+        echo "/etc/nixos changed since the build (above); nothing was switched. Deploy again." >&2
+        rm -rf "$stage" "$stage.system"
+        exit 1
+    fi
+    # Outside /etc/nixos: the flake copies that whole directory into the store.
+    mkdir -p /var/backups/nixos
+    backup=$(mktemp -d "/var/backups/nixos/$(date -u +%Y%m%dT%H%M%SZ)-XXXX")
+    for f in "${files[@]}"; do
+        if [ -e "/etc/nixos/$f" ]; then cp -a "/etc/nixos/$f" "$backup/$f"; fi
+    done
+    echo "Backed up the current files to $backup." >&2
+    restore() {
+        local f
+        for f in "${files[@]}"; do
+            if [ -e "$backup/$f" ]; then cp -a "$backup/$f" "/etc/nixos/$f"; else rm -f "/etc/nixos/$f"; fi
+        done
+        echo "Restored /etc/nixos from $backup." >&2
+    }
+    trap 'echo "Installing the new files failed; nothing was switched." >&2; restore' ERR
+    for f in "${files[@]}"; do
+        if [ -e "$stage/$f" ]; then cp -a "$stage/$f" "/etc/nixos/$f"; fi
+    done
+    nix-env -p "$profile" --set "$system"
+    trap - ERR
+    # What nixos-rebuild switch does after building: run the switch in its own
+    # unit so a dropped SSH session can't kill it halfway. Its stdin is this
+    # script's, which bash is still reading.
     rc=0
-    nixos-rebuild switch --flake '/etc/nixos#nixos-server' || rc=$?
-    rm -f "$gcroot"
+    systemd-run -E LOCALE_ARCHIVE --collect --no-ask-password --pipe --quiet \
+        --service-type=exec --unit=tekton-deploy-switch --wait \
+        "$system/bin/switch-to-configuration" switch </dev/null || rc=$?
+    rm -rf "$stage" "$stage.system"
     # switch-to-configuration also fails when the new system is active but a
     # unit failed to start or reload; rolling back is the wrong advice then.
     if [ "$(readlink -f /run/current-system)" = "$system" ]; then
         if [ "$rc" -ne 0 ]; then
-            echo "The new system is active, but nixos-rebuild switch exited $rc: some units failed to start or reload (see above). Check them with: systemctl --failed" >&2
+            echo "The new system is active, but switch-to-configuration exited $rc: some units failed to start or reload (see above). Check them with: systemctl --failed" >&2
             exit 3
         fi
-    elif [ "$rc" -ne 0 ]; then
-        echo "nixos-rebuild switch failed and the new system is not active. The previous files are in $backup; to roll back:" >&2
-        echo "  cp -a $(printf %q "$backup")/. /etc/nixos/ && nixos-rebuild switch --flake '/etc/nixos#nixos-server'" >&2
-        exit 1
     else
-        echo "WARNING: the running system is not the one that was built and diffed ($system)." >&2
+        echo "The switch failed and the new system is not active (switch-to-configuration exited $rc), but it is now the default boot generation. The previous files are in $backup; to roll back:" >&2
+        echo "  cp -a $(printf %q "$backup")/. /etc/nixos/ && nixos-rebuild switch --rollback" >&2
+        exit 1
     fi
     ;;
-restore)
-    restore "$2"
+discard)
+    rm -rf "$2" "$2.system"
     ;;
 esac
 REMOTE
@@ -337,43 +362,44 @@ deploy_nix_legacy() {
 }
 
 deploy_nix_staged() {
-    local staged backup system current answer
+    local staged stage system current answer
     info "Building the new NixOS system before switching..."
-    staged=$(nix_remote stage "${REMOTE_SRC}") || error "NixOS build failed; the server's files were restored and nothing was switched."
-    backup=$(sed -n 's/^BACKUP=//p' <<<"$staged")
+    staged=$(nix_remote stage "${REMOTE_SRC}") || error "NixOS build failed; nothing on the server was changed."
+    stage=$(sed -n 's/^STAGE=//p' <<<"$staged")
     system=$(sed -n 's/^SYSTEM=//p' <<<"$staged")
     current=$(sed -n 's/^CURRENT=//p' <<<"$staged")
     # They go back into remote commands, so accept only the shapes stage prints.
-    local backup_re='^/var/backups/nixos/[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]+$'
+    local stage_re='^/run/tekton-deploy/stage-[A-Za-z0-9]+$'
     local store_re='^/nix/store/[a-z0-9]{32}-[A-Za-z0-9._+-]+$'
-    if ! [[ "$backup" =~ $backup_re && "$system" =~ $store_re && "$current" =~ $store_re ]]; then
-        if [[ "$backup" =~ $backup_re ]]; then nix_remote restore "$backup" || true; fi
+    if ! [[ "$stage" =~ $stage_re && "$system" =~ $store_re && "$current" =~ $store_re ]]; then
+        if [[ "$stage" =~ $stage_re ]]; then nix_remote discard "$stage" || true; fi
         error "Could not read the staged build's paths from the server; nothing was switched."
     fi
 
     if [[ "$system" == "$current" ]]; then
-        $SSH "rm -f /run/tekton-deploy/system"
+        nix_remote discard "$stage"
         success "NixOS system unchanged; nothing to switch."
         return
     fi
     if [[ -t 0 ]]; then
         echo -en "${BOLD}Switch ${SERVER} to this system? [y/N]${NC} "
-        read -r answer
+        # EOF (Ctrl-D) counts as no.
+        read -r answer || { answer=; echo; }
         if [[ ! "$answer" =~ ^[Yy]$ ]]; then
-            nix_remote restore "$backup"
-            error "Not switched; the server's files were restored."
+            nix_remote discard "$stage"
+            error "Not switched; nothing on the server was changed."
         fi
     elif [[ "${DEPLOY_YES:-}" != 1 ]]; then
         # Without a terminal nobody saw the changes above, so switching needs an explicit yes.
-        nix_remote restore "$backup"
-        error "Not switched: no terminal to confirm on, and DEPLOY_YES=1 isn't set. Review the changes above and rerun with DEPLOY_YES=1 to switch without a prompt. The server's files were restored."
+        nix_remote discard "$stage"
+        error "Not switched: no terminal to confirm on, and DEPLOY_YES=1 isn't set. Review the changes above and rerun with DEPLOY_YES=1 to switch without a prompt. Nothing on the server was changed."
     fi
     local rc=0
-    nix_remote switch "$backup" "$system" || rc=$?
+    nix_remote switch "$stage" "$system" || rc=$?
     case $rc in
         0) ;;
         3) info "WARNING: switched to the new system, but some units failed to start or reload. Check them on the server with: systemctl --failed" ;;
-        *) error "NixOS switch failed (previous files: ${backup} on the server)." ;;
+        *) error "NixOS switch failed (see the server's output above)." ;;
     esac
 }
 
