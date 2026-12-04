@@ -1160,18 +1160,21 @@ clear_stale_registration() {
 }
 
 # An nspawn that was killed leaves its unix-export tmpfs mounted, and the next
-# one refuses to start while that mount point exists. Only touched while the
-# unit is down, so it can't be a running nspawn's.
+# one refuses to start while that mount point exists. Its path moved between
+# systemd versions (258 vs 262), so both are tried. Only touched while the unit
+# is down, so it can't be a running nspawn's.
 # Args: slug
 remove_nspawn_leftovers() {
-    local slug="$1" state dir="/run/systemd/nspawn/unix-export/$1"
+    local slug="$1" state dir
     state=$(unit_state "$slug")
     [[ "$state" == inactive || "$state" == failed ]] || return 0
-    [[ -d "$dir" ]] || return 0
-    if mountpoint -q -- "$dir"; then
-        umount -- "$dir" || true
-    fi
-    rmdir -- "$dir" 2>/dev/null || true
+    for dir in "/run/systemd/nspawn/unix-export/$slug" "/run/systemd/nspawn/$slug/unix-export"; do
+        [[ -d "$dir" ]] || continue
+        if mountpoint -q -- "$dir"; then
+            umount -- "$dir" || true
+        fi
+        rmdir -- "$dir" 2>/dev/null || true
+    done
 }
 
 # Stops the container without hanging on processes left inside it, and clears a
@@ -1221,13 +1224,15 @@ start_container() {
 }
 
 # Fails if systemd-machined's registration for the container is stale: its
-# Leader isn't the running container's init, or the container is down (or
-# restarting after failed starts) and machined still lists it. `nixos-container
-# run` resolves the leader through machined, so then every run fails. Passes
-# while the container is starting, or down without a registration, where
-# nixos-container run reports the problem itself. Also fails for a slug
-# `preview create` couldn't have produced, since the slug goes into a sysfs path
-# and a machinectl argument.
+# Leader isn't the container's init, or the container is down (or restarting
+# after failed starts) and machined still lists it. `nixos-container run`
+# resolves the leader through machined, so then every run fails. Newer nspawn
+# (systemd 262) boots the container anyway when it can't register, so a stale
+# Leader shows up while the unit is still activating. Passes while the
+# container is starting, or down without a registration, where nixos-container
+# run reports the problem itself. Also fails for a slug `preview create`
+# couldn't have produced, since the slug goes into a sysfs path and a
+# machinectl argument.
 # Args: slug
 check_machine_leader() {
     local slug="$1"
@@ -1238,6 +1243,14 @@ check_machine_leader() {
     local state substate leader init_pids
     state=$(unit_state "$slug")
     leader=$(machine_leader "$slug")
+    init_pids=$(container_init_pids "$slug")
+    # init.scope can briefly hold other PIDs while the container boots, and the
+    # file isn't ordered, so look for the leader anywhere in it.
+    if [[ -n "$leader" && -n "$init_pids" ]] && ! grep -qx -- "$leader" <<< "$init_pids"; then
+        error "Container '$slug' has a stale systemd-machined registration (Leader $leader, but its init is $(head -1 <<< "$init_pids"))."
+        error "Run 'preview restart $slug' to clear the registration and start it again."
+        return 1
+    fi
     if [[ "$state" != active ]]; then
         substate=$(unit_substate "$slug")
         if [[ -n "$leader" && "$substate" == auto-restart ]]; then
@@ -1252,7 +1265,6 @@ check_machine_leader() {
         fi
         return 0
     fi
-    init_pids=$(container_init_pids "$slug")
     if [[ -z "$init_pids" ]]; then
         error "Container '$slug' is running, but its init isn't in its cgroup's init.scope."
         return 1
@@ -1267,8 +1279,7 @@ check_machine_leader() {
         error "Run 'preview restart $slug' to start it again."
         return 1
     fi
-    # init.scope can briefly hold other PIDs while the container boots, and the
-    # file isn't ordered, so look for the leader anywhere in it.
+    # The check above, for a Leader that was missing on the first read.
     if ! grep -qx -- "$leader" <<< "$init_pids"; then
         error "Container '$slug' has a stale systemd-machined registration (Leader $leader, but its init is $(head -1 <<< "$init_pids"))."
         error "Run 'preview restart $slug' to clear the registration and start it again."
