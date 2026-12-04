@@ -988,31 +988,277 @@ write_env_files() {
     chmod 644 "$env_file"
 }
 
-# Fails if systemd-machined's registration for the container is stale, i.e. its
-# Leader isn't the container's real init. `nixos-container run` resolves the
-# leader through machined, so with a stale registration every run fails with
-# "nsenter: reassociate to namespaces failed: No such process" (see #201).
-# Skips the check when either PID can't be read (e.g. the container is booting).
-# Also fails for a slug `preview create` couldn't have produced, since the slug
-# goes into a sysfs path and a machinectl argument.
+# -- Container lifecycle ------------------------------------------------------
+# `nixos-container run` enters a container through nsenter, so what it runs
+# stays in the caller's cgroup (e.g. preview-webhook.service), not the
+# container's, and stopping container@<slug> doesn't kill it. nsenter waits in
+# the host's PID namespace for its child in the container's, and until that
+# child is reaped (an open `preview logs --follow`, or an nsenter that got
+# stopped) the container's old init can't finish exiting. The stop then hangs
+# until systemd gives up after 90s, and systemd-machined keeps the old
+# registration: every later start fails with "Machine '<slug>' already exists"
+# and every run with "nsenter: reassociate to namespaces failed: No such
+# process" (see #201).
+
 # Args: slug
-check_machine_leader() {
-    local slug="$1"
-    if [[ ! "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+unit_state() {
+    systemctl show -p ActiveState --value "container@$1" 2>/dev/null || true
+}
+
+# Args: slug
+unit_substate() {
+    systemctl show -p SubState --value "container@$1" 2>/dev/null || true
+}
+
+# Prints machined's Leader for the container, or nothing if it isn't registered.
+# Args: slug
+machine_leader() {
+    machinectl show -p Leader --value -- "$1" 2>/dev/null || true
+}
+
+# Prints the PIDs in the running container's init.scope. The path comes from the
+# unit's own cgroup, so it doesn't matter which slice the container runs in.
+# Args: slug
+container_init_pids() {
+    local cg
+    cg=$(systemctl show -p ControlGroup --value "container@$1" 2>/dev/null || true)
+    [[ -n "$cg" ]] || return 0
+    cat -- "/sys/fs/cgroup${cg}/payload/init.scope/cgroup.procs" 2>/dev/null || true
+}
+
+# Succeeds if the process is in the container unit's cgroup, or was in it when
+# that cgroup was deleted (an old init that hasn't finished exiting).
+# Args: pid slug
+in_container_cgroup() {
+    local path
+    path=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null) || return 1
+    path=${path% (deleted)}
+    [[ "$path" == */"container@$2.service" || "$path" == */"container@$2.service/"* ]]
+}
+
+# Succeeds if the process exists and isn't a zombie.
+# Args: pid
+proc_alive() {
+    local stat
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    stat=${stat##*) }
+    [[ "${stat:0:1}" != Z ]]
+}
+
+# Kills the processes that share the container's PID or mount namespace from
+# outside its cgroup (what `nixos-container run` left there, see above), and
+# the nsenter waiting on each. Looks at the namespaces of the running init and
+# of machined's Leader, which is the old init when a stop didn't finish.
+# Args: slug
+kill_container_intruders() {
+    local slug="$1" pid id path kind ppid host_pid host_mnt i
+    local -a roots=() pids=() desc=()
+    local -A target=() victims=()
+    readarray -t roots < <(container_init_pids "$slug")
+    pid=$(machine_leader "$slug")
+    [[ -n "$pid" ]] && roots+=("$pid")
+    host_pid=$(stat -L -c %i /proc/1/ns/pid) || return 0
+    host_mnt=$(stat -L -c %i /proc/1/ns/mnt) || return 0
+    for pid in "${roots[@]}"; do
+        # A recycled PID would point at another process's namespaces.
+        in_container_cgroup "$pid" "$slug" || continue
+        if id=$(stat -L -c %i "/proc/$pid/ns/pid" 2>/dev/null) && [[ "$id" != "$host_pid" ]]; then
+            target["pid:$id"]=1
+        fi
+        if id=$(stat -L -c %i "/proc/$pid/ns/mnt" 2>/dev/null) && [[ "$id" != "$host_mnt" ]]; then
+            target["mnt:$id"]=1
+        fi
+    done
+    [[ ${#target[@]} -gt 0 ]] || return 0
+
+    while read -r path id; do
+        kind=${path##*/}
+        [[ -n "${target["$kind:$id"]:-}" ]] || continue
+        pid=${path#/proc/}
+        pid=${pid%%/*}
+        [[ "$pid" != "$$" && "$pid" != "$BASHPID" ]] || continue
+        in_container_cgroup "$pid" "$slug" && continue
+        victims[$pid]=1
+        # The nsenter that forked it into the namespace waits from outside it,
+        # so only its mount namespace matches, and only while the container runs.
+        if [[ "$kind" == pid ]]; then
+            ppid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null || true)
+            if [[ -n "$ppid" && "$ppid" != 1 && "$(cat "/proc/$ppid/comm" 2>/dev/null || true)" == nsenter ]] &&
+                ! in_container_cgroup "$ppid" "$slug"; then
+                victims[$ppid]=1
+            fi
+        fi
+    done < <(stat -L -c '%n %i' /proc/[0-9]*/ns/pid /proc/[0-9]*/ns/mnt 2>/dev/null || true)
+    [[ ${#victims[@]} -gt 0 ]] || return 0
+
+    pids=("${!victims[@]}")
+    for pid in "${pids[@]}"; do
+        desc+=("${pid}:$(cat "/proc/$pid/comm" 2>/dev/null || echo '?')")
+    done
+    warn "Killing processes left in container '$slug' by nixos-container run: ${desc[*]}" >&2
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    # A stopped nsenter only acts on TERM once continued.
+    kill -CONT "${pids[@]}" 2>/dev/null || true
+    for i in {1..10}; do
+        for pid in "${pids[@]}"; do
+            proc_alive "$pid" && break
+            pid=""
+        done
+        [[ -n "$pid" ]] || return 0
+        sleep 0.5
+    done
+    for pid in "${pids[@]}"; do
+        proc_alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
+    done
+    return 0
+}
+
+# Clears systemd-machined's registration of a container whose unit is down.
+# Such a registration is left when the old init couldn't finish exiting (see
+# above), and makes every start fail. Killing what holds that init lets it exit,
+# and machined then drops the registration itself. If it doesn't, removes
+# machined's state for the container and restarts machined, which reloads the
+# other machines from their own state files and keeps them.
+# Args: slug
+clear_stale_registration() {
+    local slug="$1" state leader i
+    if ! valid_slug "$slug"; then
         error "Invalid preview slug '$slug'."
         return 1
     fi
-    local procs="/sys/fs/cgroup/machine.slice/container@${slug}.service/payload/init.scope/cgroup.procs"
-    local leader init_procs init
-    leader=$(machinectl show -p Leader --value -- "$slug" 2>/dev/null || true)
-    init_procs=$(cat "$procs" 2>/dev/null || true)
-    [[ -n "$leader" && -n "$init_procs" ]] || return 0
+    leader=$(machine_leader "$slug")
+    [[ -n "$leader" ]] || return 0
+    state=$(unit_state "$slug")
+    if [[ "$state" == activating && "$(unit_substate "$slug")" == auto-restart ]]; then
+        # Waiting to retry a start this registration made fail.
+        timeout 30 systemctl stop "container@$slug" || true
+        state=$(unit_state "$slug")
+    fi
+    # Anything else is a container that is up or on its way, with a
+    # registration of its own (check_machine_leader verifies it).
+    [[ "$state" == inactive || "$state" == failed ]] || return 0
+
+    warn "Container '$slug' isn't running (unit $state), but systemd-machined still has its old registration (Leader $leader); clearing it." >&2
+    kill_container_intruders "$slug"
+    for i in {1..10}; do
+        [[ -n "$(machine_leader "$slug")" ]] || return 0
+        sleep 1
+    done
+    warn "The old init of '$slug' (PID $leader) didn't exit; removing its registration from systemd-machined's state and restarting machined." >&2
+    if ! systemctl stop systemd-machined; then
+        error "Couldn't stop systemd-machined."
+        return 1
+    fi
+    rm -f -- "/run/systemd/machines/$slug" "/run/systemd/machines/unit:container@${slug}.service"
+    if ! systemctl start systemd-machined; then
+        error "Couldn't start systemd-machined again."
+        return 1
+    fi
+    if [[ -n "$(machine_leader "$slug")" ]]; then
+        error "systemd-machined still has a registration for '$slug'."
+        return 1
+    fi
+}
+
+# An nspawn that was killed leaves its unix-export tmpfs mounted, and the next
+# one refuses to start while that mount point exists. Only touched while the
+# unit is down, so it can't be a running nspawn's.
+# Args: slug
+remove_nspawn_leftovers() {
+    local slug="$1" state dir="/run/systemd/nspawn/unix-export/$1"
+    state=$(unit_state "$slug")
+    [[ "$state" == inactive || "$state" == failed ]] || return 0
+    [[ -d "$dir" ]] || return 0
+    if mountpoint -q -- "$dir"; then
+        umount -- "$dir" || true
+    fi
+    rmdir -- "$dir" 2>/dev/null || true
+}
+
+# Stops the container without hanging on processes left inside it, and leaves
+# no machined registration behind. Returns 1 if the container is still up.
+# Args: slug
+stop_container() {
+    local slug="$1" state i
+    state=$(unit_state "$slug")
+    if [[ -n "$state" && "$state" != inactive && "$state" != failed ]]; then
+        kill_container_intruders "$slug"
+        # A preview stops in seconds; systemd would wait 90s before killing it.
+        if ! timeout 30 nixos-container stop "$slug" >/dev/null 7>&-; then
+            warn "Container '$slug' didn't stop within 30s; killing it." >&2
+            kill_container_intruders "$slug"
+            systemctl kill --signal=SIGKILL "container@$slug" 2>/dev/null || true
+            for i in {1..30}; do
+                state=$(unit_state "$slug")
+                [[ "$state" == inactive || "$state" == failed ]] && break
+                sleep 1
+            done
+        fi
+        state=$(unit_state "$slug")
+        if [[ "$state" != inactive && "$state" != failed ]]; then
+            error "Container '$slug' is still ${state:-in an unknown state} after being killed."
+            return 1
+        fi
+        # Killed or failed: don't leave it listed as a failed unit.
+        [[ "$state" == failed ]] && systemctl reset-failed "container@$slug" 2>/dev/null || true
+    fi
+    remove_nspawn_leftovers "$slug"
+    clear_stale_registration "$slug"
+}
+
+# nixos-container start, after clearing a stale registration that would make it fail.
+# Args: slug
+start_container() {
+    local slug="$1"
+    clear_stale_registration "$slug" || return 1
+    # Starts that kept failing leave the unit start-limited.
+    systemctl reset-failed "container@$slug" 2>/dev/null || true
+    remove_nspawn_leftovers "$slug"
+    nixos-container start "$slug"
+}
+
+# Fails if systemd-machined's registration for the container is stale: its
+# Leader isn't the running container's init, or the container is down (or
+# restarting after failed starts) and machined still lists it. `nixos-container
+# run` resolves the leader through machined, so then every run fails. Passes
+# while the container is starting, or down without a registration, where
+# nixos-container run reports the problem itself. Also fails for a slug
+# `preview create` couldn't have produced, since the slug goes into a sysfs path
+# and a machinectl argument.
+# Args: slug
+check_machine_leader() {
+    local slug="$1"
+    if ! valid_slug "$slug"; then
+        error "Invalid preview slug '$slug'."
+        return 1
+    fi
+    local state leader init_pids
+    state=$(unit_state "$slug")
+    leader=$(machine_leader "$slug")
+    if [[ "$state" != active ]]; then
+        if [[ -n "$leader" ]] && [[ "$state" == inactive || "$state" == failed ||
+                "$(unit_substate "$slug")" == auto-restart ]]; then
+            error "Container '$slug' isn't running (unit $state), but systemd-machined still has its old registration (Leader $leader), so it can't start."
+            error "Run 'preview restart $slug' to clear the registration and start it again."
+            return 1
+        fi
+        return 0
+    fi
+    init_pids=$(container_init_pids "$slug")
+    if [[ -z "$init_pids" ]]; then
+        error "Container '$slug' is running, but its init isn't in its cgroup's init.scope."
+        return 1
+    fi
+    if [[ -z "$leader" ]]; then
+        error "Container '$slug' is running, but isn't registered with systemd-machined, so nixos-container run can't reach it."
+        error "Run 'preview restart $slug' to start it again."
+        return 1
+    fi
     # init.scope can briefly hold other PIDs while the container boots, and the
     # file isn't ordered, so look for the leader anywhere in it.
-    if ! grep -qx -- "$leader" <<< "$init_procs"; then
-        init=$(head -1 <<< "$init_procs")
-        error "Container '$slug' has a stale systemd-machined registration (Leader $leader, but its init is $init)."
-        error "nixos-container run can't reach it; until the host is rebooted, use: nsenter -t $init -m -u -i -n -p -- <cmd>"
+    if ! grep -qx -- "$leader" <<< "$init_pids"; then
+        error "Container '$slug' has a stale systemd-machined registration (Leader $leader, but its init is $(head -1 <<< "$init_pids"))."
+        error "Run 'preview restart $slug' to clear the registration and start it again."
         return 1
     fi
 }
@@ -1245,7 +1491,7 @@ cmd_create() {
     echo "$commit_sha" > "$PREVIEW_DIR/${slug}.sha"
 
     # Start the container
-    nixos-container start "$slug"
+    start_container "$slug" || fatal "Couldn't start container '$slug' (see above)."
 
     # Put the code in the container before setup runs, then queue setup and
     # app services.
@@ -1313,7 +1559,7 @@ cmd_destroy() {
     remove_caddy_config "$slug"
 
     # Stop and destroy container
-    nixos-container stop "$slug" 2>/dev/null || true
+    stop_container "$slug" || fatal "Container '$slug' won't stop (see above); not destroying it."
     nixos-container destroy "$slug"
     # Clean up stale veth interface if the kernel didn't remove it
     ip link delete "ve-${slug}" 2>/dev/null || true
@@ -1467,7 +1713,7 @@ cmd_update() {
         fi
 
         # Stop + destroy old container
-        nixos-container stop "$slug" 2>/dev/null || true
+        stop_container "$slug" || fatal "Container '$slug' won't stop (see above); not rebuilding it."
         nixos-container destroy "$slug"
         # Clean up stale veth interface if the kernel didn't remove it
         ip link delete "ve-${slug}" 2>/dev/null || true
@@ -1497,7 +1743,7 @@ cmd_update() {
         write_env_files "$slug" "$repo" "$branch" "$domain" "$host_ip" "$new_db_mode" "$db_pass" "$meta_file"
 
         # Start the container
-        nixos-container start "$slug"
+        start_container "$slug" || fatal "Couldn't start container '$slug' (see above)."
 
         # Fresh rootfs: send the full history in before setup runs, then start
         # services.
@@ -1523,6 +1769,33 @@ cmd_update() {
 
         success "Preview '$slug' rebuilt with new config. Check progress with: preview logs $slug --follow"
     fi
+}
+
+# Stops the container and starts it again with its services, clearing a stale
+# systemd-machined registration on the way (see "Container lifecycle").
+cmd_restart() {
+    local slug="${1:-}"
+    if [[ -z "$slug" ]]; then
+        fatal "Usage: preview restart <slug>"
+    fi
+
+    ensure_root
+    lock_slug "$slug"
+
+    if [[ ! -f "$PREVIEW_DIR/$slug" ]]; then
+        fatal "Preview '$slug' not found."
+    fi
+    local meta_file="$PREVIEW_DIR/${slug}.meta"
+    if [[ ! -f "$meta_file" ]]; then
+        fatal "Preview '$slug' has no ${meta_file}; recreate it with 'preview destroy' and 'preview create'."
+    fi
+
+    info "Restarting preview '$slug'..."
+    stop_container "$slug" || fatal "Container '$slug' won't stop (see above)."
+    start_container "$slug" || fatal "Couldn't start container '$slug' (see above)."
+    start_container_services "$slug" "$meta_file" ||
+        fatal "Container '$slug' started, but its services couldn't be (see above)."
+    success "Preview '$slug' restarted. Check progress with: preview logs $slug --follow"
 }
 
 # Prints the slug of every preview (one per tracking file).
@@ -1640,6 +1913,7 @@ cmd_help() {
     echo "  create <owner/repo> <branch> [--slug <slug>]    Deploy a branch as a preview"
     echo "  destroy <slug>                                   Remove a preview deployment"
     echo "  update <slug>                                    Pull latest code and rebuild"
+    echo "  restart <slug>                                   Restart a preview's container and services"
     echo "  list                                             List all preview deployments"
     echo "  logs <slug> [--follow]                           View preview build/app logs"
     echo "  build <owner/repo> <branch>                      Pre-build the preview closure"
@@ -1677,6 +1951,7 @@ case "$command" in
     create)  cmd_create "$@" ;;
     destroy) cmd_destroy "$@" ;;
     update)  cmd_update "$@" ;;
+    restart) cmd_restart "$@" ;;
     list)    cmd_list ;;
     logs)    cmd_logs "$@" ;;
     build)   cmd_build "$@" ;;
