@@ -1214,14 +1214,32 @@ caddy_has_access_log() {
     grep -qF "output file ${CADDY_LOG_DIR}/${1}@" "${CADDY_DIR}/${1}.caddy" 2>/dev/null
 }
 
-# Waits until every port the preview's routes use answers HTTP (any status).
+# Waits for the app behind the main host's "/" route (what a visitor most
+# likely asked for) for up to `seconds`, then gives the preview's other route
+# ports PREVIEW_WAKE_GRACE seconds (default 20). A port that never answers,
+# such as a service listening only on the container's localhost, would
+# otherwise hold every wake for the whole timeout.
 # Args: container_ip meta_file seconds
 wait_for_app() {
-    local ip="$1" meta_file="$2" seconds="$3"
-    local -a ports
-    readarray -t ports < <(route_ports "$meta_file")
+    local ip="$1" meta_file="$2" seconds="$3" main_port grace
+    main_port=$(jq -r '[.routes[] | select(.path == "/") | .port][0] // .routes[0].port // empty' "$meta_file")
+    if [[ -n "$main_port" ]]; then
+        wait_for_ports "$ip" "$seconds" "$main_port" || return 1
+    fi
+    local -a others
+    readarray -t others < <(route_ports "$meta_file" | grep -vx -- "${main_port:-none}")
+    [[ ${#others[@]} -gt 0 ]] || return 0
+    grace=$(parse_duration "${PREVIEW_WAKE_GRACE:-20}") || grace=20
+    wait_for_ports "$ip" "$grace" "${others[@]}"
+}
+
+# Waits until each port answers HTTP (any status), for `seconds` in all.
+# Args: container_ip seconds port...
+wait_for_ports() {
+    local ip="$1" seconds="$2"
+    shift 2
     local deadline=$(( SECONDS + seconds )) port code
-    for port in "${ports[@]}"; do
+    for port in "$@"; do
         while true; do
             code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://${ip}:${port}/" 2>/dev/null || true)
             [[ -n "$code" && "$code" != "000" ]] && break
