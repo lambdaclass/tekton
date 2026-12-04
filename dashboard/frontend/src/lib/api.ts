@@ -403,6 +403,18 @@ export interface ServerMetrics {
   start: number;
   end: number;
   step: number;
+  /** What the cards show, read at `end` (server clock) regardless of `range`. */
+  current: {
+    /** When node_exporter was last scraped; null if not in the last 30 days. */
+    sampled_at: number | null;
+    memory_used: number | null;
+    memory_total: number | null;
+    disk_used: number | null;
+    disk_total: number | null;
+    /** Bytes/s over the last 2 minutes. */
+    rx: number | null;
+    tx: number | null;
+  };
   memory: { used: MetricPoint[]; total: number | null };
   disk: { used: MetricPoint[]; total: number | null };
   network: { rx: MetricPoint[]; tx: MetricPoint[] };

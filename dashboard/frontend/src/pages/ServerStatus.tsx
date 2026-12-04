@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Navigate } from 'react-router-dom';
 import { ApiError, getMe, getServerMetrics } from '@/lib/api';
@@ -26,6 +26,9 @@ const DISK_COLOR = { stroke: 'rgb(14, 165, 233)', dot: 'bg-sky-500' };
 const RX_COLOR = { stroke: 'rgb(16, 185, 129)', dot: 'bg-emerald-500' };
 const TX_COLOR = { stroke: 'rgb(245, 158, 11)', dot: 'bg-amber-500' };
 
+/** Prometheus scrapes every 15s, so a sample older than 8 scrapes means they've stopped. */
+const STALE_AFTER_SECONDS = 120;
+
 export default function ServerStatus() {
   const { data: me } = useQuery({ queryKey: ['me'], queryFn: getMe });
   const [range, setRange] = useState<ServerMetricsRange>('24h');
@@ -43,6 +46,22 @@ export default function ServerStatus() {
   // Traffic is charted in bits/s, the unit link speeds are quoted in.
   const rxBits = useMemo(() => toBits(m?.network.rx), [m]);
   const txBits = useMemo(() => toBits(m?.network.tx), [m]);
+
+  // Re-render every few seconds so the cards' "updated … ago" keeps counting.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 5_000);
+    return () => clearInterval(id);
+  }, []);
+  // Age by the server's clock when fetched, plus the time since, so a skewed browser
+  // clock doesn't matter.
+  const sampleAge =
+    m && m.current.sampled_at !== null
+      ? m.end - m.current.sampled_at + Math.max(0, now - metricsQ.dataUpdatedAt) / 1000
+      : null;
+  const freshness: Freshness | null = m
+    ? { age: sampleAge, stale: sampleAge === null || sampleAge > STALE_AFTER_SECONDS }
+    : null;
 
   if (me && me.role !== 'admin') {
     return <Navigate to="/" replace />;
@@ -94,20 +113,23 @@ export default function ServerStatus() {
             <UsageStat
               icon={<MemoryStick className="size-4" />}
               label="Memory"
-              used={lastValue(m?.memory.used)}
-              total={m?.memory.total ?? null}
+              used={m?.current.memory_used ?? null}
+              total={m?.current.memory_total ?? null}
+              freshness={freshness}
               loading={metricsQ.isLoading}
             />
             <UsageStat
               icon={<HardDrive className="size-4" />}
               label="Disk (/)"
-              used={lastValue(m?.disk.used)}
-              total={m?.disk.total ?? null}
+              used={m?.current.disk_used ?? null}
+              total={m?.current.disk_total ?? null}
+              freshness={freshness}
               loading={metricsQ.isLoading}
             />
             <TrafficStat
-              rx={lastValue(rxBits)}
-              tx={lastValue(txBits)}
+              rx={m?.current.rx == null ? null : m.current.rx * 8}
+              tx={m?.current.tx == null ? null : m.current.tx * 8}
+              freshness={freshness}
               loading={metricsQ.isLoading}
             />
           </div>
@@ -186,17 +208,20 @@ function UsageStat({
   label,
   used,
   total,
+  freshness,
   loading,
 }: {
   icon: React.ReactNode;
   label: string;
   used: number | null;
   total: number | null;
+  freshness: Freshness | null;
   loading: boolean;
 }) {
   const pct = used !== null && total ? (used / total) * 100 : null;
+  const stale = freshness?.stale ?? false;
   const barClass =
-    pct === null ? 'bg-foreground/70' : pct >= 90 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-emerald-500';
+    pct === null || stale ? 'bg-foreground/30' : pct >= 90 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-emerald-500';
 
   return (
     <Card>
@@ -206,7 +231,9 @@ function UsageStat({
           <span className="text-xs font-medium uppercase tracking-wider">{label}</span>
         </div>
         <div className="flex items-baseline gap-2">
-          <p className="text-3xl font-semibold tabular-nums leading-none">
+          <p
+            className={`text-3xl font-semibold tabular-nums leading-none ${stale ? 'text-muted-foreground' : ''}`}
+          >
             {loading || pct === null ? '—' : `${pct.toFixed(0)}%`}
           </p>
           {used !== null && total !== null && (
@@ -218,6 +245,7 @@ function UsageStat({
         <div className="h-1.5 w-full rounded-full bg-secondary overflow-hidden mt-3">
           <div className={`h-full rounded-full ${barClass}`} style={{ width: `${pct ?? 0}%` }} />
         </div>
+        {!loading && <FreshnessLine freshness={freshness} />}
       </CardContent>
     </Card>
   );
@@ -226,10 +254,12 @@ function UsageStat({
 function TrafficStat({
   rx,
   tx,
+  freshness,
   loading,
 }: {
   rx: number | null;
   tx: number | null;
+  freshness: Freshness | null;
   loading: boolean;
 }) {
   return (
@@ -243,8 +273,30 @@ function TrafficStat({
           <TrafficLine dot={RX_COLOR.dot} label="In" value={loading ? null : rx} />
           <TrafficLine dot={TX_COLOR.dot} label="Out" value={loading ? null : tx} />
         </div>
+        {!loading && <FreshnessLine freshness={freshness} />}
       </CardContent>
     </Card>
+  );
+}
+
+type Freshness = {
+  /** Seconds since node_exporter was last scraped; null if not in the last 30 days. */
+  age: number | null;
+  stale: boolean;
+};
+
+function FreshnessLine({ freshness }: { freshness: Freshness | null }) {
+  if (!freshness) return null;
+  const { age, stale } = freshness;
+  if (!stale) {
+    return (
+      <p className="mt-2 text-xs text-muted-foreground">Updated {formatAge(age ?? 0)} ago</p>
+    );
+  }
+  return (
+    <p className="mt-2 text-xs font-medium text-amber-600 dark:text-amber-500">
+      {age === null ? 'Stale: no samples in 30 days' : `Stale: last sample ${formatAge(age)} ago`}
+    </p>
   );
 }
 
@@ -606,10 +658,14 @@ function formatBitRate(v: number): string {
   return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
 
-function toBits(points: MetricPoint[] | undefined): MetricPoint[] {
-  return (points ?? []).map(([t, v]) => [t, v * 8]);
+function formatAge(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
 }
 
-function lastValue(points: MetricPoint[] | undefined): number | null {
-  return points?.length ? points[points.length - 1][1] : null;
+function toBits(points: MetricPoint[] | undefined): MetricPoint[] {
+  return (points ?? []).map(([t, v]) => [t, v * 8]);
 }
