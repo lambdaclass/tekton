@@ -252,6 +252,7 @@ After making changes to the codebase, use `deploy.sh` to update the server. It p
 
 - **Per-server changes go in `/etc/nixos/host.nix`** on that server, never in `configuration.nix`: the next `deploy.sh nix` overwrites `configuration.nix`. Changes for every server go in `server-config/configuration.nix` and ship with `deploy.sh nix`.
 - **Never scp `agent-config.nix` directly**: it still has placeholder values, and the deploy script skips it.
+- **Server metrics (Prometheus + node_exporter) are in `configuration.nix`**, so `deploy.sh nix` rolls them out to every server. Both listen on `127.0.0.1` only. The dashboard's Server page reads from `PROMETHEUS_URL` (default `http://127.0.0.1:9090`).
 - First Rust build on a fresh server takes a while (downloading crates). Subsequent builds are fast.
 
 ### Migrating from a PAT
@@ -582,7 +583,7 @@ Run these from your laptop, on a branch that has `server-config/host.nix.example
    - **A server set up from the template** (dedicated, RAID 1): start from `server-config/host.nix.example` and copy the values from the live `configuration.nix`: boot loader, disks, initrd modules, RAID, filesystems, interface, address, prefix length, gateway, nameservers, **every** root key, domain and `stateVersion`, all exactly as they are.
    - **The staging layout**: keep `hardware-configuration.nix` and import it from `host.nix` (`imports = [ ./hardware-configuration.nix ];`). Then add the NAT interface, **every** root key, the domain and `stateVersion`.
 
-   Then add every hand edit, i.e. anything in the live files that isn't in the template the server was set up from (`git log -p server-config/configuration.nix` helps). On staging that's Tailscale, `tailscale0` in the trusted interfaces, `services.openssh.openFirewall = false`, the `admin` and `app` users with their sudo rule, and #176's Prometheus block until #176 lands.
+   Then add every hand edit, i.e. anything in the live files that isn't in the template the server was set up from (`git log -p server-config/configuration.nix` helps). On staging that's Tailscale, `tailscale0` in the trusted interfaces, `services.openssh.openFirewall = false`, and the `admin` and `app` users with their sudo rule. Leave out `services.prometheus`: `configuration.nix` has it, and a second copy in `host.nix` lists the `node` scrape job twice.
 
 5. Build the working copy and compare:
 
@@ -633,6 +634,7 @@ If a switch already happened, `nixos-rebuild switch --rollback` on the server go
 | Webhook not receiving events | `systemctl status preview-webhook` and check GitHub webhook deliveries. |
 | Preview returns 502 | App is still building. Check `preview logs <slug> --follow`. Some builds (e.g. Elixir) take 10-15 minutes. |
 | Container fails to start | `journalctl -u container@<name>` on host. |
+| Server page says Prometheus is not reachable | `systemctl status prometheus prometheus-node-exporter`. Check `curl -s localhost:9090/-/ready` on the host. |
 
 ### Authentication issues
 

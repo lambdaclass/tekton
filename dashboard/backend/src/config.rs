@@ -35,6 +35,7 @@ pub struct Config {
     pub github_api_url: String,
     /// Mints the tokens for task branches, commits and intake PRs. `None` when unconfigured.
     pub github_app: Option<Arc<GitHubApp>>,
+    pub prometheus_url: String,
 }
 
 impl Config {
@@ -81,6 +82,8 @@ impl Config {
                 .map(|u| u.trim_end_matches('/').to_string())
                 .unwrap_or_else(|_| "https://api.github.com".into()),
             github_app: GitHubApp::from_env()?,
+            prometheus_url: env::var("PROMETHEUS_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:9090".into()),
         })
     }
 }

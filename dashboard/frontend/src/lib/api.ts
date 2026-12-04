@@ -394,6 +394,34 @@ export const getTopRepos = (days?: number) => {
   return apiFetch<TopRepoRow[]>(`/api/metrics/top-repos${qs}`);
 };
 
+// Server metrics (admin only, backed by Prometheus)
+export type ServerMetricsRange = '1h' | '6h' | '24h' | '7d' | '30d';
+/** [unix seconds, value] */
+export type MetricPoint = [number, number];
+export interface ServerMetrics {
+  range: ServerMetricsRange;
+  start: number;
+  end: number;
+  step: number;
+  /** What the cards show, read at `end` (server clock) regardless of `range`. */
+  current: {
+    /** When node_exporter was last scraped; null if not in the last 30 days. */
+    sampled_at: number | null;
+    memory_used: number | null;
+    memory_total: number | null;
+    disk_used: number | null;
+    disk_total: number | null;
+    /** Bytes/s over the last 2 minutes. */
+    rx: number | null;
+    tx: number | null;
+  };
+  memory: { used: MetricPoint[]; total: number | null };
+  disk: { used: MetricPoint[]; total: number | null };
+  network: { rx: MetricPoint[]; tx: MetricPoint[] };
+}
+export const getServerMetrics = (range: ServerMetricsRange) =>
+  apiFetch<ServerMetrics>(`/api/admin/server-metrics?range=${range}`);
+
 // Audit log
 export interface AuditLogEntry {
   id: number;
