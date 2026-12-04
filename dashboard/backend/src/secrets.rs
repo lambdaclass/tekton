@@ -1,10 +1,6 @@
-use std::net::SocketAddr;
-
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -15,7 +11,6 @@ use sqlx::PgPool;
 
 use crate::auth::AdminUser;
 use crate::error::AppError;
-use crate::internal::{require_internal_caller, InternalCallers};
 use crate::models::{CreateSecretRequest, SecretEntry};
 
 // ── Encryption helpers ──
@@ -193,16 +188,13 @@ pub async fn delete_secret(
 // ── Internal endpoint for preview.sh ──
 
 /// GET /internal/secrets/{owner}/{repo}
-/// Endpoint for preview.sh on this host to fetch decrypted secrets.
+/// Endpoint for preview.sh on this host to fetch decrypted secrets; guarded in
+/// `internal::routes` (loopback, no proxy headers, and the internal token).
 /// Returns plain text with one KEY=VALUE per line.
 pub async fn internal_list_secrets(
     State(state): State<crate::AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
     Path((owner, repo)): Path<(String, String)>,
 ) -> Result<String, AppError> {
-    require_internal_caller(addr, &headers, InternalCallers::Loopback)?;
-
     let full_repo = format!("{owner}/{repo}");
     let secrets =
         load_secrets_for_repo(&state.db, &state.config.secrets_encryption_key, &full_repo).await?;

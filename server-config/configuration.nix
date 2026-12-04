@@ -183,6 +183,11 @@
         RestartSec = 5;
         EnvironmentFile = "/var/secrets/dashboard.env";
         WorkingDirectory = "/opt/dashboard";
+        # /run/dashboard holds the token preview.sh needs for /internal/secrets
+        # (root, 0600). The dashboard creates the directory itself if missing;
+        # this also clears a stale token when it stops.
+        RuntimeDirectory = "dashboard";
+        RuntimeDirectoryMode = "0700";
       };
     };
 
