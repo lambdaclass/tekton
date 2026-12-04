@@ -86,6 +86,14 @@ function wakingPage(failed: boolean): string {
 export function createWakeServer(waker: Waker): FastifyInstance {
   const fastify = Fastify({ logger: false });
 
+  // The body is never used, so don't parse it: a form post or upload to a
+  // sleeping preview must wake it, not fail with 415, 400 or 413 first.
+  fastify.removeAllContentTypeParsers();
+  fastify.addContentTypeParser("*", (_request, payload, done) => {
+    payload.resume();
+    done(null);
+  });
+
   // Any method, any path: whatever the visitor asked for, the answer is "come back soon".
   fastify.all("/*", async (request, reply) => {
     const slug = request.headers[SLUG_HEADER];

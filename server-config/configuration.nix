@@ -148,7 +148,8 @@
       (pkgs.writeShellApplication {
         name = "preview";
         # iptables: preview.sh checks the tekton-nixbld chain before every build.
-        runtimeInputs = [ iptables coreutils gnused nixos-container openssh curl jq postgresql sudo git util-linux ];
+        # iproute2: `ss` tells preview sleep-idle whether a preview has open connections.
+        runtimeInputs = [ iptables iproute2 coreutils gnused nixos-container openssh curl jq postgresql sudo git util-linux ];
         text = builtins.readFile ./preview.sh;
       })
     ];

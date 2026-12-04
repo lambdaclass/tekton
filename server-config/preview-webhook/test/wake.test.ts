@@ -85,6 +85,28 @@ test("answers JSON to API calls and non-GET methods", async () => {
   }
 });
 
+test("wakes the preview whatever the request body", async () => {
+  const { waker, calls } = recordingWaker();
+  const app = createWakeServer(waker);
+  const bodies: [string, string][] = [
+    ["application/x-www-form-urlencoded", "a=1&b=2"],
+    ["multipart/form-data; boundary=x", '--x\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--x--\r\n'],
+    ["application/json", "{not json"],
+    ["application/json", JSON.stringify({ a: "x".repeat(2_000_000) })],
+    ["application/octet-stream", "\u0000\u0001"],
+  ];
+  for (const [type, payload] of bodies) {
+    const res = await app.inject({
+      method: "POST",
+      url: "/submit",
+      headers: { "x-preview-slug": `app-${calls.length}`, "content-type": type },
+      payload,
+    });
+    assert.equal(res.statusCode, 503, type);
+  }
+  assert.equal(calls.length, bodies.length);
+});
+
 test("says the wake failed while backing off", async () => {
   const { waker, pending } = recordingWaker();
   const app = createWakeServer(waker);

@@ -917,15 +917,22 @@ generate_caddy_wake_block() {
 }
 
 # Routes to the container, or to the waker while the preview is asleep.
-# Args: slug container_ip domain meta_file
+# Sleep and wake pass "asleep"/"awake" to write the routes before changing the
+# sleep mark, so the mark never disagrees with what Caddy is serving.
+# Args: slug container_ip domain meta_file [awake|asleep]
 write_caddy_config() {
     local slug="$1"
     local container_ip="$2"
     local domain="$3"
     local meta_file="$4"
+    local state="${5:-}"
 
     local asleep=0
-    is_asleep "$slug" && asleep=1
+    case "$state" in
+        asleep) asleep=1 ;;
+        awake) ;;
+        *) is_asleep "$slug" && asleep=1 ;;
+    esac
 
     {
         echo "${slug}.${domain} {"
@@ -1183,12 +1190,36 @@ setup_service_state() {
     timeout 30 systemctl --machine="$slug" show -p ActiveState --value "$setup" </dev/null 2>/dev/null || true
 }
 
+# Prints every container port the preview's routes use, one per line.
+route_ports() {
+    jq -r '[.routes[].port] + [(.extraHosts // [])[].routes[].port] | unique | .[]' "$1"
+}
+
+# Whether Caddy has a connection open to the app, e.g. a WebSocket or an SSE
+# stream: Caddy logs those only when they close, so their log is no sign of
+# activity while they're open.
+# Args: container_ip meta_file
+has_open_connections() {
+    local ip="$1" meta_file="$2" port filter=""
+    while IFS= read -r port; do
+        filter+="${filter:+ or }dport = :${port}"
+    done < <(route_ports "$meta_file")
+    [[ -n "$filter" ]] || return 1
+    [[ -n "$(ss -tnH state established dst "$ip" "( ${filter} )" 2>/dev/null)" ]]
+}
+
+# Whether the preview's Caddy config has the access logs this version writes.
+# Previews created before sleep existed don't, until their config is rewritten.
+caddy_has_access_log() {
+    grep -qF "output file ${CADDY_LOG_DIR}/${1}@" "${CADDY_DIR}/${1}.caddy" 2>/dev/null
+}
+
 # Waits until every port the preview's routes use answers HTTP (any status).
 # Args: container_ip meta_file seconds
 wait_for_app() {
     local ip="$1" meta_file="$2" seconds="$3"
     local -a ports
-    readarray -t ports < <(jq -r '[.routes[].port] + [(.extraHosts // [])[].routes[].port] | unique | .[]' "$meta_file")
+    readarray -t ports < <(route_ports "$meta_file")
     local deadline=$(( SECONDS + seconds )) port code
     for port in "${ports[@]}"; do
         while true; do
@@ -1204,8 +1235,8 @@ wait_for_app() {
 }
 
 # Routes the preview to the waker, then stops its container. Caller holds the
-# preview's lock. Leaves the preview marked asleep even if the stop fails, so
-# its next request runs `preview wake`, which starts it again.
+# preview's lock. Marks it asleep only once Caddy routes it to the waker, and
+# keeps the mark if the stop fails, so its next request runs `preview wake`.
 # Args: slug
 sleep_preview() {
     local slug="$1"
@@ -1218,8 +1249,13 @@ sleep_preview() {
     fi
     local domain="${PREVIEW_DOMAIN:-preview.example.com}"
 
+    if ! write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file" asleep; then
+        # Put the file back, so the next reload doesn't send it to the waker.
+        write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file" awake || true
+        error "Couldn't route '$slug' to the waker; leaving it running."
+        return 1
+    fi
     touch "$SLEEP_DIR/$slug"
-    write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file" || return 1
     info "Stopping container '$slug'..."
     if ! nixos-container stop "$slug"; then
         error "Couldn't stop container '$slug'."
@@ -1228,7 +1264,9 @@ sleep_preview() {
 }
 
 # Starts the container and its services, waits for the app (unless "nowait"),
-# then routes the preview back to it. Caller holds the preview's lock.
+# then routes the preview back to it. Caller holds the preview's lock. Clears
+# the sleep mark only once Caddy routes to the app, so a failed wake is retried
+# by the next request.
 # Args: slug [nowait]
 wake_preview() {
     local slug="$1" mode="${2:-}"
@@ -1240,8 +1278,11 @@ wake_preview() {
     if [[ "$(container_state "$slug")" != active ]]; then
         info "Starting container '$slug'..."
         nixos-container start "$slug" || { error "Couldn't start container '$slug'."; return 1; }
-        start_container_services "$slug" "$meta_file" || return 1
     fi
+    # Even when the container is already up: services don't start with it, and
+    # a wake interrupted after the container started left them stopped.
+    # Starting running services does nothing.
+    start_container_services "$slug" "$meta_file" || return 1
 
     if [[ "$mode" != nowait ]]; then
         local wake_timeout
@@ -1252,9 +1293,9 @@ wake_preview() {
         wait_for_app "$local_ip" "$meta_file" "$wake_timeout" || true
     fi
 
+    write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file" awake || return 1
     rm -f "$SLEEP_DIR/$slug"
     mark_active "$slug"
-    write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file"
 }
 
 cmd_sleep() {
@@ -1287,6 +1328,13 @@ cmd_wake() {
     [[ -f "$PREVIEW_DIR/${slug}.meta" ]] || fatal "'$slug' has no ${slug}.meta (created by an old tekton)."
 
     if ! is_asleep "$slug" && [[ "$(container_state "$slug")" == active ]]; then
+        # The waker only runs this when Caddy sent it a request, so Caddy may
+        # still be serving the waker routes (e.g. a reload failed): rewrite
+        # and reload them either way.
+        local _slot _host_ip local_ip _repo _branch
+        read -r _slot _host_ip local_ip _repo _branch < "$PREVIEW_DIR/$slug"
+        write_caddy_config "$slug" "$local_ip" "${PREVIEW_DOMAIN:-preview.example.com}" \
+            "$PREVIEW_DIR/${slug}.meta" awake
         info "Preview '$slug' is already awake."
         return
     fi
@@ -1314,9 +1362,11 @@ cmd_sleep_idle() {
         valid_slug "$slug" || continue
         is_asleep "$slug" && continue
         [[ -f "$PREVIEW_DIR/${slug}.meta" ]] || continue
-        if [[ ! -e "$ACTIVITY_DIR/$slug" ]]; then
+        if [[ ! -e "$ACTIVITY_DIR/$slug" ]] || ! caddy_has_access_log "$slug"; then
             # Created before sleep existed: its idle time starts now, and its
             # Caddy config gets the access log its requests are counted from.
+            # Decided by the config, not the activity file: an update since
+            # this was deployed touched that without adding the log.
             (
                 lock_slug "$slug" nowait || exit 0
                 read -r _ _ local_ip _ _ < "$PREVIEW_DIR/$slug" || exit 1
@@ -1339,6 +1389,8 @@ cmd_sleep_idle() {
             # A request, update or wake may have come in since the check.
             is_asleep "$slug" && exit 5
             [[ $(( $(date +%s) - $(last_activity "$slug") )) -ge $idle_timeout ]] || exit 5
+            read -r _ _ local_ip _ _ < "$PREVIEW_DIR/$slug" || exit 1
+            has_open_connections "$local_ip" "$PREVIEW_DIR/${slug}.meta" && exit 7
             case "$(setup_service_state "$slug")" in
                 activating|reloading) exit 4 ;;
                 "") exit 6 ;;
@@ -1352,6 +1404,7 @@ cmd_sleep_idle() {
             4) info "Skipping '$slug': it's building." ;;
             5) ;;
             6) warn "Skipping '$slug': couldn't read its setup service's state." ;;
+            7) info "Skipping '$slug': it has open connections (e.g. a WebSocket)." ;;
             *) warn "Couldn't put '$slug' to sleep."; failed=$((failed + 1)) ;;
         esac
     done < <(list_slugs)
@@ -1592,7 +1645,11 @@ cmd_destroy() {
 
     # Remove Caddy config
     remove_caddy_config "$slug"
-    rm -f "$SLEEP_DIR/$slug" "$ACTIVITY_DIR/$slug" "$CADDY_LOG_DIR/${slug}@"*
+    rm -f "$SLEEP_DIR/$slug" "$ACTIVITY_DIR/$slug"
+    # Empty the access logs rather than delete them: Caddy keeps them open after
+    # the site is gone, and would go on writing to the deleted file for a new
+    # preview with this slug, which would then look idle however busy it is.
+    truncate -c -s 0 -- "$CADDY_LOG_DIR/${slug}@"*
 
     # Stop and destroy container
     nixos-container stop "$slug" 2>/dev/null || true
