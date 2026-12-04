@@ -1145,19 +1145,18 @@ clear_stale_registration() {
         sleep 1
     done
     warn "The old init of '$slug' (PID $leader) didn't exit; removing its registration from systemd-machined's state and restarting machined." >&2
-    if ! systemctl stop systemd-machined; then
-        error "Couldn't stop systemd-machined."
-        return 1
-    fi
-    rm -f -- "/run/systemd/machines/$slug" "/run/systemd/machines/unit:container@${slug}.service"
-    if ! systemctl start systemd-machined; then
-        error "Couldn't start systemd-machined again."
-        return 1
-    fi
-    if [[ -n "$(machine_leader "$slug")" ]]; then
-        error "systemd-machined still has a registration for '$slug'."
-        return 1
-    fi
+    # machined is D-Bus activated, so a machinectl call from another preview
+    # can cancel the stop, or start machined again before the files are gone
+    # and have it reload the registration.
+    for i in {1..3}; do
+        systemctl stop systemd-machined || warn "Couldn't stop systemd-machined (attempt $i)." >&2
+        rm -f -- "/run/systemd/machines/$slug" "/run/systemd/machines/unit:container@${slug}.service"
+        systemctl start systemd-machined || warn "Couldn't start systemd-machined again (attempt $i)." >&2
+        [[ -n "$(machine_leader "$slug")" ]] || return 0
+        sleep 1
+    done
+    error "systemd-machined still has a registration for '$slug'."
+    return 1
 }
 
 # An nspawn that was killed leaves its unix-export tmpfs mounted, and the next
@@ -1175,8 +1174,8 @@ remove_nspawn_leftovers() {
     rmdir -- "$dir" 2>/dev/null || true
 }
 
-# Stops the container without hanging on processes left inside it, and leaves
-# no machined registration behind. Returns 1 if the container is still up.
+# Stops the container without hanging on processes left inside it, and clears a
+# stale machined registration. Returns 1 only if the container is still up.
 # Args: slug
 stop_container() {
     local slug="$1" state i
@@ -1184,8 +1183,8 @@ stop_container() {
     if [[ -n "$state" && "$state" != inactive && "$state" != failed ]]; then
         kill_container_intruders "$slug"
         # A preview stops in seconds; systemd would wait 90s before killing it.
-        if ! timeout 30 nixos-container stop "$slug" >/dev/null 7>&-; then
-            warn "Container '$slug' didn't stop within 30s; killing it." >&2
+        if ! timeout 60 nixos-container stop "$slug" >/dev/null 7>&-; then
+            warn "Container '$slug' didn't stop within 60s; killing it." >&2
             kill_container_intruders "$slug"
             systemctl kill --signal=SIGKILL "container@$slug" 2>/dev/null || true
             for i in {1..30}; do
@@ -1203,7 +1202,11 @@ stop_container() {
         [[ "$state" == failed ]] && systemctl reset-failed "container@$slug" 2>/dev/null || true
     fi
     remove_nspawn_leftovers "$slug"
-    clear_stale_registration "$slug"
+    # The container is down, which is all callers need: start_container clears
+    # the registration again and fails if it can't.
+    clear_stale_registration "$slug" ||
+        warn "Container '$slug' stopped, but its systemd-machined registration wasn't cleared; the next start retries it." >&2
+    return 0
 }
 
 # nixos-container start, after clearing a stale registration that would make it fail.
@@ -1232,12 +1235,17 @@ check_machine_leader() {
         error "Invalid preview slug '$slug'."
         return 1
     fi
-    local state leader init_pids
+    local state substate leader init_pids
     state=$(unit_state "$slug")
     leader=$(machine_leader "$slug")
     if [[ "$state" != active ]]; then
-        if [[ -n "$leader" ]] && [[ "$state" == inactive || "$state" == failed ||
-                "$(unit_substate "$slug")" == auto-restart ]]; then
+        substate=$(unit_substate "$slug")
+        if [[ -n "$leader" && "$substate" == auto-restart ]]; then
+            error "Container '$slug' keeps failing to start, because systemd-machined still has its old registration (Leader $leader)."
+            error "Run 'preview restart $slug' to clear the registration and start it again."
+            return 1
+        fi
+        if [[ -n "$leader" ]] && [[ "$state" == inactive || "$state" == failed ]]; then
             error "Container '$slug' isn't running (unit $state), but systemd-machined still has its old registration (Leader $leader), so it can't start."
             error "Run 'preview restart $slug' to clear the registration and start it again."
             return 1
@@ -1248,6 +1256,11 @@ check_machine_leader() {
     if [[ -z "$init_pids" ]]; then
         error "Container '$slug' is running, but its init isn't in its cgroup's init.scope."
         return 1
+    fi
+    if [[ -z "$leader" ]]; then
+        # Another preview's clear_stale_registration may be restarting machined.
+        sleep 1
+        leader=$(machine_leader "$slug")
     fi
     if [[ -z "$leader" ]]; then
         error "Container '$slug' is running, but isn't registered with systemd-machined, so nixos-container run can't reach it."
