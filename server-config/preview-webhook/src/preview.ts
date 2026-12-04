@@ -137,6 +137,10 @@ export async function destroyPreview(slug: string): Promise<void> {
   await runPreview(["destroy", slug]);
 }
 
+export async function wakePreview(slug: string): Promise<void> {
+  await runPreview(["wake", slug]);
+}
+
 const PREVIEW_LINK_MARKER = "<!-- preview-link -->";
 
 export async function addPreviewLinkToPR(

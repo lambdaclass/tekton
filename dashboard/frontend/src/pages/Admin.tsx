@@ -31,6 +31,8 @@ import {
   toggleSentrySource,
   listSentryIssues,
   testSentrySource,
+  getPreviewSettings,
+  setPreviewSettings,
 } from '@/lib/api';
 import type { PolicyPreset, IntakeSource, SentrySource, SentrySourceInput } from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -47,7 +49,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
-import { Users, KeyRound, Shield, Building, Trash2, Plus, X, Settings, Zap, Eye, ScrollText, FlaskConical, Pencil, Info, Bug } from 'lucide-react';
+import { Users, KeyRound, Shield, Building, Trash2, Plus, X, Settings, Zap, Eye, ScrollText, FlaskConical, Pencil, Info, Bug, Moon } from 'lucide-react';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Navigate } from 'react-router-dom';
@@ -67,6 +69,7 @@ export default function Admin() {
       <h1 className="text-2xl font-bold">Admin</h1>
       <UsersSection queryClient={queryClient} />
       <SecretsSection queryClient={queryClient} />
+      <PreviewSettingsSection queryClient={queryClient} />
       <PoliciesSection queryClient={queryClient} />
       <OrgPoliciesSection queryClient={queryClient} />
       <IntakeSourcesSection queryClient={queryClient} />
@@ -242,6 +245,99 @@ function RepoPermissionsDialog({ login, onClose }: { login: string; onClose: () 
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function PreviewSettingsSection({ queryClient }: { queryClient: ReturnType<typeof useQueryClient> }) {
+  // null until the admin edits the field; until then it shows the saved value.
+  const [draft, setDraft] = useState<string | null>(null);
+
+  const { data: settings, isLoading } = useQuery({
+    queryKey: ['admin-preview-settings'],
+    queryFn: getPreviewSettings,
+  });
+
+  const mutation = useMutation({
+    mutationFn: (minutes: number | null) => setPreviewSettings({ idle_timeout_minutes: minutes }),
+    onSuccess: (data) => {
+      queryClient.setQueryData(['admin-preview-settings'], data);
+      setDraft(null);
+    },
+  });
+
+  const saved = settings?.idle_timeout_minutes ?? null;
+  const value = draft ?? (saved === null ? '' : String(saved));
+
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = value.trim();
+    mutation.mutate(trimmed === '' ? null : Number(trimmed));
+  };
+
+  return (
+    <Card data-testid="preview-settings">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Moon className="size-5" />
+          Previews
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {isLoading ? (
+          <p className="text-muted-foreground text-sm">Loading preview settings...</p>
+        ) : (
+          <>
+            <p className="text-sm" data-testid="preview-sleep-status">
+              {saved === null
+                ? 'Idle previews keep running until their PR closes.'
+                : `Previews sleep after ${saved} minutes without requests, and their next request wakes them.`}
+              {settings?.updated_by && (
+                <span className="text-muted-foreground">
+                  {' '}
+                  Last changed by {settings.updated_by}
+                  {settings.updated_at && ` on ${new Date(settings.updated_at).toLocaleDateString()}`}.
+                </span>
+              )}
+            </p>
+            <form onSubmit={handleSave} noValidate className="flex flex-wrap items-end gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="preview-idle-timeout">Sleep after (minutes without requests)</Label>
+                <Input
+                  id="preview-idle-timeout"
+                  type="number"
+                  inputMode="numeric"
+                  min={5}
+                  placeholder="Never"
+                  value={value}
+                  onChange={(e) => setDraft(e.target.value)}
+                  className="w-48"
+                />
+              </div>
+              <Button type="submit" size="sm" disabled={mutation.isPending || draft === null}>
+                Save
+              </Button>
+              {saved !== null && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={mutation.isPending}
+                  onClick={() => mutation.mutate(null)}
+                >
+                  Never sleep
+                </Button>
+              )}
+            </form>
+            <p className="text-muted-foreground text-xs">
+              Checked every 5 minutes, so the minimum is 5. Leave empty to never sleep previews.
+            </p>
+            {mutation.error && (
+              <p className="text-destructive text-sm">{(mutation.error as Error).message}</p>
+            )}
+          </>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 

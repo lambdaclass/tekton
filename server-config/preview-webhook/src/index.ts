@@ -3,12 +3,14 @@ import { loadConfig, createTokenProvider } from "./config.js";
 import { registerInternalTokenRoute } from "./internal-token.js";
 import { verifySignature, parsePREvent } from "./github.js";
 import { planAction, KeyedQueue } from "./pr-actions.js";
+import { Waker, createWakeServer } from "./wake.js";
 import {
   prToSlug,
   resolveUniqueSlug,
   createPreview,
   updatePreview,
   destroyPreview,
+  wakePreview,
   addPreviewLinkToPR,
   ensurePreviewLinkOnPR,
   listActiveSlugs,
@@ -178,10 +180,16 @@ async function main(): Promise<void> {
   await fastify.listen({ port: config.port, host: "0.0.0.0" });
   console.log(`Webhook server listening on http://0.0.0.0:${config.port}`);
 
+  // Loopback only: Caddy is its one client, and the slug header it trusts
+  // must not be reachable from the internet or from preview containers.
+  const wakeServer = createWakeServer(new Waker({ wake: wakePreview }));
+  await wakeServer.listen({ port: config.wakePort, host: "127.0.0.1" });
+  console.log(`Waker listening on http://127.0.0.1:${config.wakePort}`);
+
   // Graceful shutdown
   const shutdown = async () => {
     console.log("Shutting down...");
-    await fastify.close();
+    await Promise.all([fastify.close(), wakeServer.close()]);
     process.exit(0);
   };
   process.on("SIGTERM", shutdown);
