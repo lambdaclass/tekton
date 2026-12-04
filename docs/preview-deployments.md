@@ -73,6 +73,19 @@ Pre-builds the NixOS container closure for a repo without creating a preview. Us
 preview build myorg/myapp feature-branch
 ```
 
+### `preview sleep <slug>` / `preview wake <slug>`
+
+Stops a preview's container until its next request, or starts it again. See [Sleeping previews](#sleeping-previews).
+
+```bash
+preview sleep myapp-pr-42
+preview wake myapp-pr-42
+```
+
+### `preview sleep-idle`
+
+Puts every preview that has had no request for `PREVIEW_IDLE_TIMEOUT` to sleep. `preview-sleep-idle.timer` runs it every 5 minutes.
+
 ## How It Works
 
 1. `preview create` fetches `preview-config.nix` from the repo at the given branch (via GitHub API, cached by commit SHA)
@@ -81,6 +94,23 @@ preview build myorg/myapp feature-branch
 4. Tekton writes `/etc/preview.env` into the container filesystem before it boots: preview metadata (`PREVIEW_REPO_URL`, `PREVIEW_BRANCH`, `PREVIEW_HOST`, `PREVIEW_URL`, forwarded host secrets)
 5. The container starts and tekton sends the branch's code in (see [Code delivery](#code-delivery)); then the repo's `setupService` clones/builds the app, and `appServices` run the live process(es)
 6. Caddy is configured with routes from `previewMeta.routes` to proxy the subdomain to the container
+
+## Sleeping previews
+
+A preview gets looked at for a few minutes and then sits idle, holding its memory until the PR closes. With `PREVIEW_IDLE_TIMEOUT` set in `/var/secrets/preview.env` (e.g. `2h`; `7200` and `90m` also work), idle previews are stopped and started again by their next request. A stopped container uses no memory, and its build stays on disk, so waking it only takes as long as the app's startup.
+
+- **Idle:** Caddy writes each preview host's access log to `/var/log/caddy/previews/<slug>@<host>.log`. A preview's last activity is the newest of those logs and of `/var/lib/preview-deploys/.activity/<slug>`, which create, update and wake touch. Every 5 minutes `preview-sleep-idle.timer` runs `preview sleep-idle`, which sleeps previews idle for longer than the timeout. It skips a preview whose setup service is running (a build) or that another `preview` command is working on. The first run after this is deployed starts every existing preview's clock and adds the access log to its Caddy config.
+- **Sleep:** `/var/lib/preview-deploys/.sleep/<slug>` marks the preview asleep, its Caddy routes point at the waker, and its container stops.
+- **Wake:** the waker is part of preview-webhook, on `127.0.0.1:3101` (`WAKE_PORT`). Caddy tells it which preview a request is for in the `X-Preview-Slug` header. It answers `503` with `Retry-After: 5`: browsers get a page that reloads every 5 seconds, other requests get `{"status":"waking"}`. Meanwhile it runs `preview wake <slug>` once. That starts the container and its services, waits for every port in the preview's routes to answer HTTP (up to `PREVIEW_WAKE_TIMEOUT`, default 300 seconds), then routes the preview back to the container. After a failed wake, it waits 30 seconds before trying again.
+- **Updates:** a push to a sleeping preview's PR wakes it to rebuild it (`preview update` needs the container running), and it goes back to sleep once it's idle again.
+
+`preview list` shows sleeping previews as `sleeping`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PREVIEW_IDLE_TIMEOUT` | unset (never sleep) | Idle time before a preview sleeps: seconds, or a number with `s`, `m`, `h` or `d` |
+| `PREVIEW_WAKE_TIMEOUT` | `300` | How long `preview wake` waits for the app before routing to it anyway |
+| `WAKE_PORT` | `3101` | Port of the waker on `127.0.0.1`; read by both preview-webhook and `preview` |
 
 ## GitHub Webhook Integration
 
@@ -136,6 +166,8 @@ Environment variables in `/var/secrets/preview.env`:
 | `GITHUB_APP_INSTALLATION_ID` | Yes | The App's installation ID on your org |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | Yes | Path to the App's private key; always `/var/secrets/github-app.pem` (root, `0400`) |
 | `WEBHOOK_PORT` | No | Port for webhook server (default: `3100`) |
+| `WAKE_PORT` | No | Port of the waker for sleeping previews, on `127.0.0.1` (default: `3101`); see [Sleeping previews](#sleeping-previews) |
+| `PREVIEW_IDLE_TIMEOUT` | No | Sleep previews idle for this long, e.g. `2h` (default: unset, never) |
 | `ALLOWED_REPOS` | No | Comma-separated `owner/repo` allowlist (empty = allow all repos owned by the App installation's account) |
 
 `GITHUB_TOKEN` must **not** be set: PAT auth was removed, and the webhook refuses to start if it's there. See [Deployment Guide > GitHub App](deployment-guide.md#2-github-app).

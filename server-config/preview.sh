@@ -18,6 +18,13 @@ CLOSURE_CACHE_DIR="$PREVIEW_DIR/.closure-cache"
 # Root-only bare mirrors of preview repos (see "Code sync" below)
 REPO_CACHE_DIR="$PREVIEW_DIR/.repo-cache"
 CONTAINERS_DIR="/var/lib/nixos-containers"
+# Sleeping previews (see "Sleep and wake" below). A file named after the slug
+# in SLEEP_DIR marks it asleep; the mtime of its file in ACTIVITY_DIR is its
+# last create, update or wake. Caddy writes each preview host's access log to
+# CADDY_LOG_DIR/<slug>@<host>.log ('@' can't appear in a slug).
+SLEEP_DIR="$PREVIEW_DIR/.sleep"
+ACTIVITY_DIR="$PREVIEW_DIR/.activity"
+CADDY_LOG_DIR="/var/log/caddy/previews"
 
 # -- Load secrets -------------------------------------------------------------
 load_secrets() {
@@ -54,8 +61,11 @@ ensure_root() {
 }
 
 ensure_dirs() {
-    mkdir -p "$PREVIEW_DIR" "$CADDY_DIR" "$AGENT_DIR" "$CONFIG_CACHE_DIR" "$CLOSURE_CACHE_DIR" "$REPO_CACHE_DIR"
+    mkdir -p "$PREVIEW_DIR" "$CADDY_DIR" "$AGENT_DIR" "$CONFIG_CACHE_DIR" "$CLOSURE_CACHE_DIR" "$REPO_CACHE_DIR" \
+        "$SLEEP_DIR" "$ACTIVITY_DIR"
     chmod 700 "$REPO_CACHE_DIR"
+    # Caddy refuses a config whose log file it can't open, so it must own this.
+    install -d -m 0750 -o caddy -g caddy "$CADDY_LOG_DIR"
 }
 
 # -- IP allocation (shared with agents) --------------------------------------
@@ -885,16 +895,47 @@ generate_caddy_route_blocks() {
     done < <(jq -c "${routes_sel} | sort_by([(.path | length), .path]) | reverse | .[]" "$meta_file")
 }
 
+# The access log `preview sleep-idle` reads a host's last request from.
+# Args: slug host
+generate_caddy_log_block() {
+    local slug="$1" host="$2"
+    echo "    log {"
+    echo "        output file ${CADDY_LOG_DIR}/${slug}@${host}.log {"
+    echo "            roll_size 1MiB"
+    echo "            roll_keep 1"
+    echo "        }"
+    echo "    }"
+}
+
+# A sleeping preview's routes: everything goes to the waker in preview-webhook,
+# which starts `preview wake` and serves a "waking up" page meanwhile.
+generate_caddy_wake_block() {
+    local slug="$1"
+    echo "    reverse_proxy 127.0.0.1:${WAKE_PORT:-3101} {"
+    echo "        header_up X-Preview-Slug ${slug}"
+    echo "    }"
+}
+
+# Routes to the container, or to the waker while the preview is asleep.
+# Args: slug container_ip domain meta_file
 write_caddy_config() {
     local slug="$1"
     local container_ip="$2"
     local domain="$3"
     local meta_file="$4"
 
+    local asleep=0
+    is_asleep "$slug" && asleep=1
+
     {
         echo "${slug}.${domain} {"
         echo "    import cloudflare_tls"
-        generate_caddy_route_blocks "$container_ip" "$meta_file" ".routes"
+        generate_caddy_log_block "$slug" "${slug}.${domain}"
+        if [[ $asleep -eq 1 ]]; then
+            generate_caddy_wake_block "$slug"
+        else
+            generate_caddy_route_blocks "$container_ip" "$meta_file" ".routes"
+        fi
         echo "}"
 
         # Extra host blocks (e.g. landing subdomains)
@@ -906,7 +947,12 @@ write_caddy_config() {
             echo ""
             echo "${prefix}-${slug}.${domain} {"
             echo "    import cloudflare_tls"
-            generate_caddy_route_blocks "$container_ip" "$meta_file" ".extraHosts[${i}].routes"
+            generate_caddy_log_block "$slug" "${prefix}-${slug}.${domain}"
+            if [[ $asleep -eq 1 ]]; then
+                generate_caddy_wake_block "$slug"
+            else
+                generate_caddy_route_blocks "$container_ip" "$meta_file" ".extraHosts[${i}].routes"
+            fi
             echo "}"
         done
     } > "${CADDY_DIR}/${slug}.caddy"
@@ -1082,6 +1128,238 @@ read_service_names() {
     fi
 }
 
+# -- Sleep and wake -----------------------------------------------------------
+# A stopped container costs no RAM, and its build survives on disk, so an idle
+# preview is put to sleep (`preview sleep`, or `preview sleep-idle` from a
+# timer) and woken by its next request (`preview wake`, run by the waker in
+# preview-webhook that Caddy routes a sleeping preview to).
+
+is_asleep() {
+    [[ -f "$SLEEP_DIR/$1" ]]
+}
+
+mark_active() {
+    touch "$ACTIVITY_DIR/$1"
+}
+
+# Prints the unix time of the preview's last request, create, update or wake.
+last_activity() {
+    local slug="$1" latest=0 f t
+    for f in "$ACTIVITY_DIR/$slug" "$CADDY_LOG_DIR/${slug}@"*; do
+        [[ -e "$f" ]] || continue
+        t=$(stat -c %Y -- "$f") || continue
+        if [[ $t -gt $latest ]]; then
+            latest=$t
+        fi
+    done
+    echo "$latest"
+}
+
+# Prints a duration in seconds: plain seconds, or a number with s/m/h/d.
+# Empty means 0. Fails on anything else.
+parse_duration() {
+    local d="$1"
+    [[ -z "$d" ]] && { echo 0; return 0; }
+    [[ "$d" =~ ^([0-9]+)([smhd]?)$ ]] || return 1
+    local n=$((10#${BASH_REMATCH[1]}))
+    case "${BASH_REMATCH[2]}" in
+        ""|s) echo "$n" ;;
+        m) echo $(( n * 60 )) ;;
+        h) echo $(( n * 3600 )) ;;
+        d) echo $(( n * 86400 )) ;;
+    esac
+}
+
+container_state() {
+    timeout 30 systemctl show -p ActiveState --value "container@$1" </dev/null 2>/dev/null || true
+}
+
+# Prints the setup service's state inside the container (active, activating,
+# ...), or nothing if it can't be read. Goes through the container's systemd
+# over D-Bus, so nothing is left running inside it.
+setup_service_state() {
+    local slug="$1" setup
+    setup=$(jq -r '.setupService' "$PREVIEW_DIR/${slug}.meta")
+    timeout 30 systemctl --machine="$slug" show -p ActiveState --value "$setup" </dev/null 2>/dev/null || true
+}
+
+# Waits until every port the preview's routes use answers HTTP (any status).
+# Args: container_ip meta_file seconds
+wait_for_app() {
+    local ip="$1" meta_file="$2" seconds="$3"
+    local -a ports
+    readarray -t ports < <(jq -r '[.routes[].port] + [(.extraHosts // [])[].routes[].port] | unique | .[]' "$meta_file")
+    local deadline=$(( SECONDS + seconds )) port code
+    for port in "${ports[@]}"; do
+        while true; do
+            code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://${ip}:${port}/" 2>/dev/null || true)
+            [[ -n "$code" && "$code" != "000" ]] && break
+            if [[ $SECONDS -ge $deadline ]]; then
+                warn "Port ${port} didn't answer within ${seconds}s."
+                return 1
+            fi
+            sleep 1
+        done
+    done
+}
+
+# Routes the preview to the waker, then stops its container. Caller holds the
+# preview's lock. Leaves the preview marked asleep even if the stop fails, so
+# its next request runs `preview wake`, which starts it again.
+# Args: slug
+sleep_preview() {
+    local slug="$1"
+    local _slot _host_ip local_ip _repo _branch
+    read -r _slot _host_ip local_ip _repo _branch < "$PREVIEW_DIR/$slug" || return 1
+    local meta_file="$PREVIEW_DIR/${slug}.meta"
+    if [[ ! -f "$meta_file" ]]; then
+        error "'$slug' has no ${slug}.meta (created by an old tekton), so it can't sleep."
+        return 1
+    fi
+    local domain="${PREVIEW_DOMAIN:-preview.example.com}"
+
+    touch "$SLEEP_DIR/$slug"
+    write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file" || return 1
+    info "Stopping container '$slug'..."
+    if ! nixos-container stop "$slug"; then
+        error "Couldn't stop container '$slug'."
+        return 1
+    fi
+}
+
+# Starts the container and its services, waits for the app (unless "nowait"),
+# then routes the preview back to it. Caller holds the preview's lock.
+# Args: slug [nowait]
+wake_preview() {
+    local slug="$1" mode="${2:-}"
+    local _slot _host_ip local_ip _repo _branch
+    read -r _slot _host_ip local_ip _repo _branch < "$PREVIEW_DIR/$slug" || return 1
+    local meta_file="$PREVIEW_DIR/${slug}.meta"
+    local domain="${PREVIEW_DOMAIN:-preview.example.com}"
+
+    if [[ "$(container_state "$slug")" != active ]]; then
+        info "Starting container '$slug'..."
+        nixos-container start "$slug" || { error "Couldn't start container '$slug'."; return 1; }
+        start_container_services "$slug" "$meta_file" || return 1
+    fi
+
+    if [[ "$mode" != nowait ]]; then
+        local wake_timeout
+        wake_timeout=$(parse_duration "${PREVIEW_WAKE_TIMEOUT:-300}") || wake_timeout=300
+        info "Waiting up to ${wake_timeout}s for '$slug' to answer..."
+        # Route it to the app anyway after that: a 502 says more than a
+        # "waking up" page that never ends.
+        wait_for_app "$local_ip" "$meta_file" "$wake_timeout" || true
+    fi
+
+    rm -f "$SLEEP_DIR/$slug"
+    mark_active "$slug"
+    write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file"
+}
+
+cmd_sleep() {
+    local slug="${1:-}"
+    [[ -n "$slug" ]] || fatal "Usage: preview sleep <slug>"
+
+    ensure_root
+    ensure_dirs
+    load_secrets
+    lock_slug "$slug"
+    [[ -f "$PREVIEW_DIR/$slug" ]] || fatal "Preview '$slug' not found."
+
+    if is_asleep "$slug"; then
+        info "Preview '$slug' is already asleep."
+        return
+    fi
+    sleep_preview "$slug" || fatal "Couldn't put '$slug' to sleep (see above)."
+    success "Preview '$slug' is asleep. Its next request wakes it."
+}
+
+cmd_wake() {
+    local slug="${1:-}"
+    [[ -n "$slug" ]] || fatal "Usage: preview wake <slug>"
+
+    ensure_root
+    ensure_dirs
+    load_secrets
+    lock_slug "$slug"
+    [[ -f "$PREVIEW_DIR/$slug" ]] || fatal "Preview '$slug' not found."
+    [[ -f "$PREVIEW_DIR/${slug}.meta" ]] || fatal "'$slug' has no ${slug}.meta (created by an old tekton)."
+
+    if ! is_asleep "$slug" && [[ "$(container_state "$slug")" == active ]]; then
+        info "Preview '$slug' is already awake."
+        return
+    fi
+    wake_preview "$slug" || fatal "Couldn't wake '$slug' (see above)."
+    success "Preview '$slug' is awake."
+}
+
+# Puts every preview that has had no request for PREVIEW_IDLE_TIMEOUT to sleep.
+# Run by preview-sleep-idle.timer; does nothing while the timeout isn't set.
+cmd_sleep_idle() {
+    ensure_root
+    ensure_dirs
+    load_secrets
+
+    local idle_timeout
+    idle_timeout=$(parse_duration "${PREVIEW_IDLE_TIMEOUT:-}") \
+        || fatal "PREVIEW_IDLE_TIMEOUT='${PREVIEW_IDLE_TIMEOUT}' isn't a duration like 7200, 90m or 2h."
+    if [[ $idle_timeout -eq 0 ]]; then
+        info "Idle sleep is off: PREVIEW_IDLE_TIMEOUT isn't set in $SECRETS_FILE."
+        return
+    fi
+
+    local slug now last rc slept=0 failed=0
+    while IFS= read -r slug; do
+        valid_slug "$slug" || continue
+        is_asleep "$slug" && continue
+        [[ -f "$PREVIEW_DIR/${slug}.meta" ]] || continue
+        if [[ ! -e "$ACTIVITY_DIR/$slug" ]]; then
+            # Created before sleep existed: its idle time starts now, and its
+            # Caddy config gets the access log its requests are counted from.
+            (
+                lock_slug "$slug" nowait || exit 0
+                read -r _ _ local_ip _ _ < "$PREVIEW_DIR/$slug" || exit 1
+                mark_active "$slug"
+                write_caddy_config "$slug" "$local_ip" "${PREVIEW_DOMAIN:-preview.example.com}" \
+                    "$PREVIEW_DIR/${slug}.meta" || exit 1
+            ) || warn "Couldn't add an access log to '$slug'."
+            continue
+        fi
+        now=$(date +%s)
+        last=$(last_activity "$slug")
+        [[ $(( now - last )) -ge $idle_timeout ]] || continue
+        [[ "$(container_state "$slug")" == active ]] || continue
+
+        # In a subshell, so the lock is scoped to this preview. `set -e` is
+        # off in there (it runs under ||), so every step checks for itself.
+        rc=0
+        (
+            lock_slug "$slug" nowait || exit 3
+            # A request, update or wake may have come in since the check.
+            is_asleep "$slug" && exit 5
+            [[ $(( $(date +%s) - $(last_activity "$slug") )) -ge $idle_timeout ]] || exit 5
+            case "$(setup_service_state "$slug")" in
+                activating|reloading) exit 4 ;;
+                "") exit 6 ;;
+            esac
+            info "Preview '$slug' has been idle for $(( ($(date +%s) - last) / 60 )) minutes; putting it to sleep."
+            sleep_preview "$slug" || exit 1
+        ) || rc=$?
+        case $rc in
+            0) slept=$((slept + 1)) ;;
+            3) info "Skipping '$slug': another operation on it is running." ;;
+            4) info "Skipping '$slug': it's building." ;;
+            5) ;;
+            6) warn "Skipping '$slug': couldn't read its setup service's state." ;;
+            *) warn "Couldn't put '$slug' to sleep."; failed=$((failed + 1)) ;;
+        esac
+    done < <(list_slugs)
+
+    [[ $failed -eq 0 ]] || fatal "Put $slept previews to sleep; $failed failed (see above)."
+    success "Put $slept idle previews to sleep."
+}
+
 # -- Commands -----------------------------------------------------------------
 
 cmd_build() {
@@ -1167,6 +1445,8 @@ cmd_create() {
     if [[ -f "$PREVIEW_DIR/$slug" ]]; then
         fatal "Preview '$slug' already exists. Use 'preview destroy $slug' first."
     fi
+    # Left by a preview of the same slug that wasn't fully destroyed.
+    rm -f "$SLEEP_DIR/$slug"
 
     local domain="${PREVIEW_DOMAIN:-preview.example.com}"
     local admin_ssh_key="${ADMIN_SSH_KEY:-}"
@@ -1257,6 +1537,7 @@ cmd_create() {
     fi
 
     # Write Caddy config from meta routes
+    mark_active "$slug"
     write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file"
 
     if [[ $started -eq 0 ]]; then
@@ -1311,6 +1592,7 @@ cmd_destroy() {
 
     # Remove Caddy config
     remove_caddy_config "$slug"
+    rm -f "$SLEEP_DIR/$slug" "$ACTIVITY_DIR/$slug" "$CADDY_LOG_DIR/${slug}@"*
 
     # Stop and destroy container
     nixos-container stop "$slug" 2>/dev/null || true
@@ -1413,6 +1695,13 @@ cmd_update() {
         # ── CODE-ONLY UPDATE (fast path) ──────────────────────────────────
         info "NixOS closure unchanged — doing code-only update"
 
+        # The code goes in through the running container, so wake it first.
+        # Its services restart below, so don't wait for the app.
+        if is_asleep "$slug"; then
+            info "Preview '$slug' is asleep; waking it for the update."
+            wake_preview "$slug" nowait || fatal "Failed to wake '$slug' for the update."
+        fi
+
         # Send the new commits in; setup fetches them on its rebuild.
         sync_code "$slug" "$repo" "$branch" "$new_sha" "$old_sha" \
             || fatal "Failed to sync code into '$slug'."
@@ -1429,6 +1718,7 @@ cmd_update() {
 
         # Record the commit only now, so a failed update is retried by the next one.
         echo "$new_sha" > "$sha_file"
+        mark_active "$slug"
 
         success "Preview '$slug' is rebuilding (code-only). Check progress with: preview logs $slug --follow"
     else
@@ -1508,7 +1798,10 @@ cmd_update() {
             services_started=0
         fi
 
-        # Rewrite Caddy config from new meta
+        # Rewrite Caddy config from new meta. The new container is running, so
+        # a preview that was asleep is awake now.
+        rm -f "$SLEEP_DIR/$slug"
+        mark_active "$slug"
         write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file"
 
         # Clean up
@@ -1588,7 +1881,9 @@ cmd_list() {
         read -r _slot _host_ip _local_ip _repo branch < "$f"
 
         local status
-        if nixos-container status "$name" 2>/dev/null | grep -q "up"; then
+        if is_asleep "$name"; then
+            status="${CYAN}sleeping${NC}"
+        elif nixos-container status "$name" 2>/dev/null | grep -q "up"; then
             status="${GREEN}running${NC}"
         else
             status="${YELLOW}stopped${NC}"
@@ -1643,6 +1938,9 @@ cmd_help() {
     echo "  list                                             List all preview deployments"
     echo "  logs <slug> [--follow]                           View preview build/app logs"
     echo "  build <owner/repo> <branch>                      Pre-build the preview closure"
+    echo "  sleep <slug>                                     Stop a preview until its next request"
+    echo "  wake <slug>                                      Start a sleeping preview"
+    echo "  sleep-idle                                       Sleep previews idle for PREVIEW_IDLE_TIMEOUT"
     echo "  scrub-tokens                                     Remove GitHub tokens older versions left in previews"
     echo "  help                                             Show this help"
     echo ""
@@ -1681,6 +1979,9 @@ case "$command" in
     logs)    cmd_logs "$@" ;;
     build)   cmd_build "$@" ;;
     scrub-tokens) cmd_scrub_tokens ;;
+    sleep)   cmd_sleep "$@" ;;
+    wake)    cmd_wake "$@" ;;
+    sleep-idle) cmd_sleep_idle ;;
     help|--help|-h) cmd_help ;;
     *)       fatal "Unknown command: $command. Run 'preview help' for usage." ;;
 esac

@@ -194,5 +194,25 @@
         WorkingDirectory = "/opt/preview-webhook";
       };
     };
+
+    # Puts previews with no request for PREVIEW_IDLE_TIMEOUT (in
+    # /var/secrets/preview.env; unset = off) to sleep. Their next request
+    # wakes them through the waker in preview-webhook.
+    systemd.services.preview-sleep-idle = {
+      description = "Put idle previews to sleep";
+      after = [ "caddy.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        Environment = "PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin";
+        ExecStart = "/run/current-system/sw/bin/preview sleep-idle";
+      };
+    };
+    systemd.timers.preview-sleep-idle = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "10min";
+        OnUnitActiveSec = "5min";
+      };
+    };
   };
 }
