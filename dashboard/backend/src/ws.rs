@@ -2,10 +2,12 @@ use std::net::SocketAddr;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{ConnectInfo, Path, State, WebSocketUpgrade};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use tokio::sync::broadcast;
 
 use crate::error::AppError;
+use crate::internal::{require_internal_caller, InternalCallers};
 use crate::shell;
 use crate::AppState;
 
@@ -75,19 +77,10 @@ async fn handle_preview_logs(mut socket: WebSocket, state: AppState, slug: Strin
 pub async fn internal_preview_logs(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Result<String, AppError> {
-    let ip = addr.ip();
-    let allowed = ip.is_loopback()
-        || matches!(ip, std::net::IpAddr::V4(v4) if {
-            let o = v4.octets();
-            o[0] == 10 && o[1] == 100
-        });
-    if !allowed {
-        return Err(AppError::Forbidden(
-            "This endpoint is only accessible from localhost or agent containers".into(),
-        ));
-    }
+    require_internal_caller(addr, &headers, InternalCallers::LoopbackOrContainers)?;
     shell::get_preview_logs(&state.config, &slug, 100).await
 }
 

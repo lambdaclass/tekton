@@ -104,7 +104,14 @@
 
         dashboard.${config.tekton.domain} {
           import cloudflare_tls
-          reverse_proxy localhost:3200
+          # /internal/* is for preview.sh and agent containers, which call
+          # the dashboard directly. Proxied requests come from localhost too.
+          handle /internal/* {
+            respond 404
+          }
+          handle {
+            reverse_proxy localhost:3200
+          }
         }
 
         import /etc/caddy/previews/*.caddy

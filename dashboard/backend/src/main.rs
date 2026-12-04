@@ -7,6 +7,7 @@ mod error;
 mod github_app;
 mod intake;
 mod intake_admin;
+mod internal;
 mod metrics;
 mod mirror;
 mod models;
@@ -241,7 +242,10 @@ async fn main() -> anyhow::Result<()> {
     let index_html = std::fs::read_to_string(format!("{static_dir}/index.html"))
         .unwrap_or_else(|_| "<h1>index.html not found</h1>".into());
 
-    // Internal routes (localhost-only, not behind /api so Caddy won't proxy them)
+    // Internal routes for preview.sh and agent containers. Caddy proxies every
+    // path on dashboard.DOMAIN here, so a request from the internet also comes
+    // from localhost: each handler calls internal::require_internal_caller, which
+    // also refuses proxied requests, and Caddy answers /internal/* with a 404.
     let internal = Router::new()
         .route(
             "/internal/secrets/{owner}/{repo}",
