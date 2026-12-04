@@ -196,9 +196,9 @@
       };
     };
 
-    # Puts previews with no request for PREVIEW_IDLE_TIMEOUT (in
-    # /var/secrets/preview.env; unset = off) to sleep. Their next request
-    # wakes them through the waker in preview-webhook.
+    # Puts previews with no request for the idle timeout set in the dashboard
+    # (Admin → Previews; off until set) to sleep. Their next request wakes
+    # them through the waker in preview-webhook.
     systemd.services.preview-sleep-idle = {
       description = "Put idle previews to sleep";
       after = [ "caddy.service" ];

@@ -1342,18 +1342,24 @@ cmd_wake() {
     success "Preview '$slug' is awake."
 }
 
-# Puts every preview that has had no request for PREVIEW_IDLE_TIMEOUT to sleep.
-# Run by preview-sleep-idle.timer; does nothing while the timeout isn't set.
+# Puts every preview that has had no request for the idle timeout to sleep.
+# Run by preview-sleep-idle.timer; does nothing while the timeout isn't set
+# in the dashboard or the dashboard can't be reached.
 cmd_sleep_idle() {
     ensure_root
     ensure_dirs
     load_secrets
 
-    local idle_timeout
-    idle_timeout=$(parse_duration "${PREVIEW_IDLE_TIMEOUT:-}") \
-        || fatal "PREVIEW_IDLE_TIMEOUT='${PREVIEW_IDLE_TIMEOUT}' isn't a duration like 7200, 90m or 2h."
+    # Set by admins in the dashboard (Admin → Previews).
+    local settings idle_timeout
+    if ! settings=$(curl -sf --max-time 10 "http://127.0.0.1:3200/internal/preview-settings"); then
+        warn "Couldn't read the preview settings from the dashboard; not putting any preview to sleep."
+        return
+    fi
+    idle_timeout=$(jq -r '.idle_timeout_seconds // 0' <<< "$settings")
+    [[ "$idle_timeout" =~ ^[0-9]+$ ]] || fatal "The dashboard returned an invalid idle timeout: $settings"
     if [[ $idle_timeout -eq 0 ]]; then
-        info "Idle sleep is off: PREVIEW_IDLE_TIMEOUT isn't set in $SECRETS_FILE."
+        info "Idle sleep is off (Admin → Previews in the dashboard)."
         return
     fi
 
@@ -1997,7 +2003,7 @@ cmd_help() {
     echo "  build <owner/repo> <branch>                      Pre-build the preview closure"
     echo "  sleep <slug>                                     Stop a preview until its next request"
     echo "  wake <slug>                                      Start a sleeping preview"
-    echo "  sleep-idle                                       Sleep previews idle for PREVIEW_IDLE_TIMEOUT"
+    echo "  sleep-idle                                       Sleep previews idle for the dashboard's timeout"
     echo "  scrub-tokens                                     Remove GitHub tokens older versions left in previews"
     echo "  help                                             Show this help"
     echo ""

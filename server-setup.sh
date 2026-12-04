@@ -556,9 +556,6 @@ GITHUB_APP_INSTALLATION_ID=${GITHUB_APP_INSTALLATION_ID}
 GITHUB_APP_PRIVATE_KEY_PATH=/var/secrets/github-app.pem
 # SSH public key injected into preview containers (tekton uses this to grant SSH access)
 ADMIN_SSH_KEY=${SSH_KEY}
-# Sleep previews with no request for this long (e.g. 2h); unset = never.
-# Their next request wakes them. See docs/preview-deployments.md.
-# PREVIEW_IDLE_TIMEOUT=2h
 # Add any repo-specific hostSecrets here, e.g.:
 # POSTMARK_API_KEY=...
 # GOOGLE_CLIENT_ID=...

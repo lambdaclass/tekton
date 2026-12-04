@@ -11,6 +11,7 @@ mod metrics;
 mod mirror;
 mod models;
 mod policies;
+mod preview_settings;
 mod previews;
 mod public_config;
 mod secrets;
@@ -143,6 +144,14 @@ async fn main() -> anyhow::Result<()> {
             "/admin/settings/ai",
             delete(settings::delete_global_ai_settings),
         )
+        .route(
+            "/admin/settings/previews",
+            get(preview_settings::get_preview_settings),
+        )
+        .route(
+            "/admin/settings/previews",
+            put(preview_settings::put_preview_settings),
+        )
         // Admin: Intake Sources
         .route("/admin/intake/sources", get(intake_admin::list_sources))
         .route("/admin/intake/sources", post(intake_admin::create_source))
@@ -250,6 +259,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/internal/preview-logs/{slug}",
             get(ws::internal_preview_logs),
+        )
+        .route(
+            "/internal/preview-settings",
+            get(preview_settings::internal_preview_settings),
         );
 
     // Recover tasks that were in-progress before the server restarted

@@ -84,7 +84,7 @@ preview wake myapp-pr-42
 
 ### `preview sleep-idle`
 
-Puts every preview that has had no request for `PREVIEW_IDLE_TIMEOUT` to sleep. `preview-sleep-idle.timer` runs it every 5 minutes.
+Puts every preview that has had no request for the idle timeout set in the dashboard to sleep. `preview-sleep-idle.timer` runs it every 5 minutes.
 
 ## How It Works
 
@@ -97,7 +97,7 @@ Puts every preview that has had no request for `PREVIEW_IDLE_TIMEOUT` to sleep. 
 
 ## Sleeping previews
 
-A preview gets looked at for a few minutes and then sits idle, holding its memory until the PR closes. With `PREVIEW_IDLE_TIMEOUT` set in `/var/secrets/preview.env` (e.g. `2h`; `7200` and `90m` also work), idle previews are stopped and started again by their next request. A stopped container uses no memory, and its build stays on disk, so waking it only takes as long as the app's startup.
+A preview gets looked at for a few minutes and then sits idle, holding its memory until the PR closes. Once an admin sets an idle timeout in the dashboard (**Admin → Previews**, in minutes; at least 5, since the check runs every 5 minutes), idle previews are stopped and started again by their next request. It's off until set, and "Never sleep" turns it off again. A stopped container uses no memory, and its build stays on disk, so waking it only takes as long as the app's startup.
 
 - **Idle:** Caddy writes each preview host's access log to `/var/log/caddy/previews/<slug>@<host>.log`. A preview's last activity is the newest of those logs and of `/var/lib/preview-deploys/.activity/<slug>`, which create, update and wake touch. Every 5 minutes `preview-sleep-idle.timer` runs `preview sleep-idle`, which sleeps previews idle for longer than the timeout. Caddy logs a WebSocket or streamed response only when it closes, so a preview with an established connection from the host to one of its route ports also counts as active. It skips a preview whose setup service is running (a build) or that another `preview` command is working on. A preview whose Caddy config has no access log yet (created before this, and not rewritten since) gets one, and its clock starts then.
 - **Sleep:** the preview's Caddy routes point at the waker, `/var/lib/preview-deploys/.sleep/<slug>` marks it asleep, and its container stops.
@@ -106,9 +106,10 @@ A preview gets looked at for a few minutes and then sits idle, holding its memor
 
 `preview list` shows sleeping previews as `sleeping`.
 
+`preview sleep-idle` reads the timeout from the dashboard (`GET http://127.0.0.1:3200/internal/preview-settings`, refused when proxied); if the dashboard can't be reached, it puts nothing to sleep. The rest is set in `/var/secrets/preview.env`:
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PREVIEW_IDLE_TIMEOUT` | unset (never sleep) | Idle time before a preview sleeps: seconds, or a number with `s`, `m`, `h` or `d` |
 | `PREVIEW_WAKE_TIMEOUT` | `300` | How long `preview wake` waits for the app before routing to it anyway |
 | `WAKE_PORT` | `3101` | Port of the waker on `127.0.0.1`; read by both preview-webhook and `preview` |
 
@@ -167,7 +168,6 @@ Environment variables in `/var/secrets/preview.env`:
 | `GITHUB_APP_PRIVATE_KEY_PATH` | Yes | Path to the App's private key; always `/var/secrets/github-app.pem` (root, `0400`) |
 | `WEBHOOK_PORT` | No | Port for webhook server (default: `3100`) |
 | `WAKE_PORT` | No | Port of the waker for sleeping previews, on `127.0.0.1` (default: `3101`); see [Sleeping previews](#sleeping-previews) |
-| `PREVIEW_IDLE_TIMEOUT` | No | Sleep previews idle for this long, e.g. `2h` (default: unset, never) |
 | `ALLOWED_REPOS` | No | Comma-separated `owner/repo` allowlist (empty = allow all repos owned by the App installation's account) |
 
 `GITHUB_TOKEN` must **not** be set: PAT auth was removed, and the webhook refuses to start if it's there. See [Deployment Guide > GitHub App](deployment-guide.md#2-github-app).
