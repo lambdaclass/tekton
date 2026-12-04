@@ -1356,8 +1356,13 @@ cmd_sleep_idle() {
         warn "Couldn't read the preview settings from the dashboard; not putting any preview to sleep."
         return
     fi
-    idle_timeout=$(jq -r '.idle_timeout_seconds // 0' <<< "$settings")
-    [[ "$idle_timeout" =~ ^[0-9]+$ ]] || fatal "The dashboard returned an invalid idle timeout: $settings"
+    # A dashboard older than this script answers this path with its web app's
+    # HTML (e.g. mid-deploy, before it's restarted): treat that like no answer.
+    idle_timeout=$(jq -r '.idle_timeout_seconds // 0' <<< "$settings" 2>/dev/null) || idle_timeout=""
+    if [[ ! "$idle_timeout" =~ ^[0-9]+$ ]]; then
+        warn "The dashboard didn't return a valid idle timeout; not putting any preview to sleep. Got: ${settings:0:200}"
+        return
+    fi
     if [[ $idle_timeout -eq 0 ]]; then
         info "Idle sleep is off (Admin → Previews in the dashboard)."
         return
