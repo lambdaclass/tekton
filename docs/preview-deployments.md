@@ -48,6 +48,14 @@ Pulls latest code from the branch and rebuilds inside the container.
 preview update myapp-pr-42
 ```
 
+### `preview restart <slug>`
+
+Stops the container and starts it again with its services, without rebuilding. It also clears a stale systemd-machined registration (see [Troubleshooting](#preview-commands-report-a-stale-systemd-machined-registration)).
+
+```bash
+preview restart myapp-pr-42
+```
+
 ### `preview list`
 
 Lists all preview deployments with their status and URL.
@@ -210,12 +218,26 @@ journalctl -u container@<slug>
 
 ### `preview` commands report a stale systemd-machined registration
 
-`preview logs`, `preview update` and `preview create` check that machined's `Leader` for the container is the container's real init before using `nixos-container run`. When it isn't, every `nixos-container run <slug>` fails with `nsenter: reassociate to namespaces failed: No such process`. This happens when the container's previous instance didn't finish shutting down, for example because processes were left running inside it. Clearing the registration takes a host reboot. Until then, reach the container through its real init:
+`preview logs`, `preview update` and `preview create` check that systemd-machined's registration for the container is current before using `nixos-container run`. A registration is stale when its `Leader` isn't the running container's init, or when the container is down (or restarting after failed starts) and `machinectl list` still shows it. Then `nixos-container start <slug>` fails with `Machine '<slug>' already exists` in `journalctl -u container@<slug>`, and `nixos-container run <slug>` with `nsenter: reassociate to namespaces failed: No such process`.
+
+The cause is a process left inside the container by `nixos-container run`, such as an open `preview logs --follow`. nsenter keeps such processes in the caller's cgroup, so stopping `container@<slug>` doesn't kill them, and the container's old init can't finish exiting while one is left. The stop then hangs for 90s, and machined keeps the old registration.
+
+`preview` prevents this and recovers from it without a reboot:
+
+- Before every stop (`destroy`, `update`, `restart`), it kills the processes that share the container's namespaces from outside its cgroup, and the `nsenter` waiting on each. A stop that still takes over 60s gets the container killed.
+- Before every start, it clears a stale registration of a container that is down. It first kills whatever holds the old init (that init then exits, and machined drops the registration). If the old init still doesn't exit, it removes `/run/systemd/machines/<slug>` and `/run/systemd/machines/unit:container@<slug>.service` and restarts `systemd-machined`, which reloads the other machines from their own state files. In that case the old init stays behind as a process with no memory and no namespaces. It tries the restart up to 3 times, since a `machinectl` call from another preview can start machined again in between.
+
+So when a command reports a stale registration, run:
 
 ```bash
-init=$(head -1 /sys/fs/cgroup/machine.slice/container@<slug>.service/payload/init.scope/cgroup.procs)
-nsenter -t $init -m -u -i -n -p -- /run/current-system/sw/bin/systemctl start --no-block <setup-service> <app-services...>
-nsenter -t $init -m -u -i -n -p -- /run/current-system/sw/bin/journalctl -u <setup-service> -f --no-pager
+preview restart <slug>
+```
+
+To look at it by hand, compare machined's leader with the container's init. The unit's cgroup depends on its slice, so read it from systemd:
+
+```bash
+machinectl show <slug> -p Leader
+cat "/sys/fs/cgroup$(systemctl show container@<slug> -p ControlGroup --value)/payload/init.scope/cgroup.procs"
 ```
 
 ### Webhook not receiving events
