@@ -104,7 +104,11 @@
 
         dashboard.${config.tekton.domain} {
           import cloudflare_tls
-          reverse_proxy localhost:3200
+          # Every preview's sleep or wake reloads Caddy; keep the live log
+          # WebSockets open across reloads.
+          reverse_proxy localhost:3200 {
+            stream_close_delay 1h
+          }
         }
 
         import /etc/caddy/previews/*.caddy

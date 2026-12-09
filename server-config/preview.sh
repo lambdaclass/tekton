@@ -883,6 +883,18 @@ NIXEOF
 
 # Writes Caddy config blocks for a route array from the meta JSON.
 # Routes are sorted by path length descending (most specific first, "/" last).
+# A reverse_proxy to the container, indented for a handle block. A Caddy
+# reload closes every proxied WebSocket and stream unless stream_close_delay
+# is set, and every preview's sleep or wake reloads Caddy for all of them, so
+# an open LiveView or SSE on one preview would drop whenever another one
+# slept. With the delay, a stream survives reloads for up to that long.
+# Args: upstream
+generate_caddy_proxy() {
+    echo "        reverse_proxy $1 {"
+    echo "            stream_close_delay 1h"
+    echo "        }"
+}
+
 generate_caddy_route_blocks() {
     local container_ip="$1"
     local meta_file="$2"
@@ -903,18 +915,18 @@ generate_caddy_route_blocks() {
             # Catch-all: wrapped in handle { } so it participates in Caddy's
             # mutual-exclusivity group with the other handle blocks above it.
             echo "    handle {"
-            echo "        reverse_proxy ${container_ip}:${port}"
+            generate_caddy_proxy "${container_ip}:${port}"
             echo "    }"
         elif [[ "$strip_prefix" == "true" ]]; then
             # Strip-prefix routing (e.g. /admin/*): redir bare path + handle_path
             local base_path="${path%/\*}"
             echo "    redir ${base_path} ${base_path}/"
             echo "    handle_path ${path} {"
-            echo "        reverse_proxy ${container_ip}:${port}"
+            generate_caddy_proxy "${container_ip}:${port}"
             echo "    }"
         else
             echo "    handle ${path} {"
-            echo "        reverse_proxy ${container_ip}:${port}"
+            generate_caddy_proxy "${container_ip}:${port}"
             echo "    }"
         fi
     done < <(jq -c "${routes_sel} | sort_by([(.path | length), .path]) | reverse | .[]" "$meta_file")
