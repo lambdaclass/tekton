@@ -48,6 +48,14 @@ Pulls latest code from the branch and rebuilds inside the container.
 preview update myapp-pr-42
 ```
 
+### `preview restart <slug>`
+
+Stops the container and starts it again with its services, without rebuilding. It also clears a stale systemd-machined registration (see [Troubleshooting](#preview-commands-report-a-stale-systemd-machined-registration)).
+
+```bash
+preview restart myapp-pr-42
+```
+
 ### `preview list`
 
 Lists all preview deployments with their status and URL.
@@ -100,7 +108,7 @@ Puts every preview that has had no request for the idle timeout set in the dashb
 A preview gets looked at for a few minutes and then sits idle, holding its memory until the PR closes. Once an admin sets an idle timeout in the dashboard (**Admin → Previews**, in minutes; at least 5, since the check runs every 5 minutes), idle previews are stopped and started again by their next request. It's off until set, and "Never sleep" turns it off again. A stopped container uses no memory, and its build stays on disk, so waking it only takes as long as the app's startup.
 
 - **Idle:** Caddy writes each preview host's access log to `/var/log/caddy/previews/<slug>@<host>.log`. A preview's last activity is the newest of those logs and of `/var/lib/preview-deploys/.activity/<slug>`, which create, update and wake touch. Every 5 minutes `preview-sleep-idle.timer` runs `preview sleep-idle`, which sleeps previews idle for longer than the timeout. Caddy logs a WebSocket or streamed response only when it closes, so a preview with an established connection from the host to one of its route ports also counts as active. It skips a preview whose setup service is running (a build) or that another `preview` command is working on. A preview whose Caddy config has no access log yet (created before this, and not rewritten since) gets one, and its clock starts then.
-- **Sleep:** the preview's Caddy routes point at the waker, `/var/lib/preview-deploys/.sleep/<slug>` marks it asleep, and its container stops.
+- **Sleep:** the preview's Caddy routes point at the waker, `/var/lib/preview-deploys/.sleep/<slug>` marks it asleep, and its container stops, the same way `preview destroy` stops it, so an open `preview logs --follow` can't hang the stop or leave a stale registration. `preview restart` on a sleeping preview wakes it.
 - **Wake:** the waker is part of preview-webhook, on `127.0.0.1:3101` (`WAKE_PORT`). Caddy tells it which preview a request is for in the `X-Preview-Slug` header. It answers `503` with `Retry-After: 5`: browsers get a page that reloads every 5 seconds, other requests get `{"status":"waking"}`. Meanwhile it runs `preview wake <slug>` once. That starts the container and its services, waits for the app behind the main host's `/` route to answer HTTP (up to `PREVIEW_WAKE_TIMEOUT`, default 300 seconds) and then up to `PREVIEW_WAKE_GRACE` (default 20 seconds) for the preview's other route ports, then routes the preview back to the container and clears the mark. The grace keeps one port that never answers (such as a service listening only on the container's `127.0.0.1`) from holding every wake for the whole timeout. A wake that fails or is interrupted leaves the mark, so the next request retries it; after a failure the waker waits 30 seconds first.
 - **Updates:** a push to a sleeping preview's PR wakes it to rebuild it (`preview update` needs the container running), and it goes back to sleep once it's idle again.
 
@@ -243,12 +251,26 @@ journalctl -u container@<slug>
 
 ### `preview` commands report a stale systemd-machined registration
 
-`preview logs`, `preview update` and `preview create` check that machined's `Leader` for the container is the container's real init before using `nixos-container run`. When it isn't, every `nixos-container run <slug>` fails with `nsenter: reassociate to namespaces failed: No such process`. This happens when the container's previous instance didn't finish shutting down, for example because processes were left running inside it. Clearing the registration takes a host reboot. Until then, reach the container through its real init:
+`preview logs`, `preview update` and `preview create` check that systemd-machined's registration for the container is current before using `nixos-container run`. A registration is stale when its `Leader` isn't the running container's init, or when the container is down (or restarting after failed starts) and `machinectl list` still shows it. Then `nixos-container start <slug>` fails with `Machine '<slug>' already exists` in `journalctl -u container@<slug>`, and `nixos-container run <slug>` with `nsenter: reassociate to namespaces failed: No such process`.
+
+The cause is a process left inside the container by `nixos-container run`, such as an open `preview logs --follow`. nsenter keeps such processes in the caller's cgroup, so stopping `container@<slug>` doesn't kill them, and the container's old init can't finish exiting while one is left. The stop then hangs for 90s, and machined keeps the old registration.
+
+`preview` prevents this and recovers from it without a reboot:
+
+- Before every stop (`destroy`, `update`, `restart`), it kills the processes that share the container's namespaces from outside its cgroup, and the `nsenter` waiting on each. A stop that still takes over 60s gets the container killed.
+- Before every start, it clears a stale registration of a container that is down. It first kills whatever holds the old init (that init then exits, and machined drops the registration). If the old init still doesn't exit, it asks machined to unregister just that machine (`UnregisterMachine`, which unlike `machinectl terminate` kills nothing), leaving every other machine alone. In that case the old init stays behind as a process with no memory and no namespaces.
+
+So when a command reports a stale registration, run:
 
 ```bash
-init=$(head -1 /sys/fs/cgroup/machine.slice/container@<slug>.service/payload/init.scope/cgroup.procs)
-nsenter -t $init -m -u -i -n -p -- /run/current-system/sw/bin/systemctl start --no-block <setup-service> <app-services...>
-nsenter -t $init -m -u -i -n -p -- /run/current-system/sw/bin/journalctl -u <setup-service> -f --no-pager
+preview restart <slug>
+```
+
+To look at it by hand, compare machined's leader with the container's init. The unit's cgroup depends on its slice, so read it from systemd:
+
+```bash
+machinectl show <slug> -p Leader
+cat "/sys/fs/cgroup$(systemctl show container@<slug> -p ControlGroup --value)/payload/init.scope/cgroup.procs"
 ```
 
 ### Webhook not receiving events
