@@ -104,7 +104,11 @@
 
         dashboard.${config.tekton.domain} {
           import cloudflare_tls
-          reverse_proxy localhost:3200
+          # Every preview's sleep or wake reloads Caddy; keep the live log
+          # WebSockets open across reloads.
+          reverse_proxy localhost:3200 {
+            stream_close_delay 1h
+          }
         }
 
         import /etc/caddy/previews/*.caddy
@@ -148,7 +152,8 @@
       (pkgs.writeShellApplication {
         name = "preview";
         # iptables: preview.sh checks the tekton-nixbld chain before every build.
-        runtimeInputs = [ iptables coreutils gnused nixos-container openssh curl jq postgresql sudo git util-linux ];
+        # iproute2: `ss` tells preview sleep-idle whether a preview has open connections.
+        runtimeInputs = [ iptables iproute2 coreutils gnused nixos-container openssh curl jq postgresql sudo git util-linux ];
         text = builtins.readFile ./preview.sh;
       })
     ];
@@ -192,6 +197,26 @@
         RestartSec = 5;
         EnvironmentFile = "/var/secrets/preview.env";
         WorkingDirectory = "/opt/preview-webhook";
+      };
+    };
+
+    # Puts previews with no request for the idle timeout set in the dashboard
+    # (Admin → Previews; off until set) to sleep. Their next request wakes
+    # them through the waker in preview-webhook.
+    systemd.services.preview-sleep-idle = {
+      description = "Put idle previews to sleep";
+      after = [ "caddy.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        Environment = "PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin";
+        ExecStart = "/run/current-system/sw/bin/preview sleep-idle";
+      };
+    };
+    systemd.timers.preview-sleep-idle = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "10min";
+        OnUnitActiveSec = "5min";
       };
     };
   };

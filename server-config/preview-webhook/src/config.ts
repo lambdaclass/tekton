@@ -44,6 +44,8 @@ export interface Config {
   githubWebhookSecret: string;
   previewDomain: string;
   port: number;
+  // The waker Caddy sends sleeping previews' requests to; localhost only.
+  wakePort: number;
   allowedRepos: string[];
 }
 
@@ -52,6 +54,7 @@ export function loadConfig(env: Env = process.env): Config {
     githubWebhookSecret: requireEnv(env, "GITHUB_WEBHOOK_SECRET"),
     previewDomain: requireEnv(env, "PREVIEW_DOMAIN"),
     port: parseInt(optionalEnv(env, "WEBHOOK_PORT", "3100"), 10),
+    wakePort: parseInt(optionalEnv(env, "WAKE_PORT", "3101"), 10),
     allowedRepos: optionalEnv(env, "ALLOWED_REPOS", "")
       .split(",")
       .map((r) => r.trim())

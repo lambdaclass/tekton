@@ -481,6 +481,20 @@ export const setGlobalAiSettings = (data: { provider: string; api_key?: string; 
 export const deleteGlobalAiSettings = () =>
   apiFetch<{ deleted: boolean }>('/api/admin/settings/ai', { method: 'DELETE' });
 
+// Admin: Preview settings
+export interface PreviewSettings {
+  /** Minutes without a request before a preview sleeps; null means never. */
+  idle_timeout_minutes: number | null;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+export const getPreviewSettings = () => apiFetch<PreviewSettings>('/api/admin/settings/previews');
+export const setPreviewSettings = (data: { idle_timeout_minutes: number | null }) =>
+  apiFetch<PreviewSettings>('/api/admin/settings/previews', {
+    method: 'PUT',
+    body: JSON.stringify(data),
+  });
+
 // Intake Sources
 export interface IntakeSource {
   id: number;

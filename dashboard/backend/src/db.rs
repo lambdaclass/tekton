@@ -308,6 +308,18 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         .execute(pool)
         .await;
 
+    // Create preview_settings table (singleton – read by `preview sleep-idle`)
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS preview_settings (
+            id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+            idle_timeout_minutes INTEGER,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_by TEXT
+        )",
+    )
+    .execute(pool)
+    .await?;
+
     // Create global_ai_config table (singleton – stores org-wide fallback AI key)
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS global_ai_config (

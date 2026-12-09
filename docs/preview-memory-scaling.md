@@ -244,6 +244,9 @@ build when `node_modules` exists and `/tmp/force-rebuild` is absent
 (`preview-config.nix:66-69`), so a stopped container's build survives on disk and a
 restart is seconds, not minutes.
 
+Items 17 to 19 are implemented as `preview sleep`, `preview sleep-idle` and the waker in
+preview-webhook; see [Sleeping previews](preview-deployments.md#sleeping-previews).
+
 **17. [tekton] Add `preview stop <slug>` and `preview start <slug>`**, thin wrappers over
 `nixos-container stop/start` plus `start_container_services`.
 
