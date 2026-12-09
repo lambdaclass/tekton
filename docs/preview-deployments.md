@@ -225,7 +225,7 @@ The cause is a process left inside the container by `nixos-container run`, such 
 `preview` prevents this and recovers from it without a reboot:
 
 - Before every stop (`destroy`, `update`, `restart`), it kills the processes that share the container's namespaces from outside its cgroup, and the `nsenter` waiting on each. A stop that still takes over 60s gets the container killed.
-- Before every start, it clears a stale registration of a container that is down. It first kills whatever holds the old init (that init then exits, and machined drops the registration). If the old init still doesn't exit, it removes `/run/systemd/machines/<slug>` and `/run/systemd/machines/unit:container@<slug>.service` and restarts `systemd-machined`, which reloads the other machines from their own state files. In that case the old init stays behind as a process with no memory and no namespaces. It tries the restart up to 3 times, since a `machinectl` call from another preview can start machined again in between.
+- Before every start, it clears a stale registration of a container that is down. It first kills whatever holds the old init (that init then exits, and machined drops the registration). If the old init still doesn't exit, it asks machined to unregister just that machine (`UnregisterMachine`, which unlike `machinectl terminate` kills nothing), leaving every other machine alone. In that case the old init stays behind as a process with no memory and no namespaces.
 
 So when a command reports a stale registration, run:
 
