@@ -7,6 +7,7 @@ mod error;
 mod github_app;
 mod intake;
 mod intake_admin;
+mod internal;
 mod metrics;
 mod mirror;
 mod models;
@@ -60,6 +61,20 @@ async fn main() -> anyhow::Result<()> {
     let db = db::init_pool(&config.database_url, &config.secrets_encryption_key).await?;
     let listen_addr = config.listen_addr.clone();
     let static_dir = config.static_dir.clone();
+
+    // preview.sh reads this to call /internal/secrets. Not fatal: in local
+    // development the default path under /run usually isn't writable, and
+    // nothing there needs it.
+    if let Err(e) = internal::write_token_file(
+        std::path::Path::new(&config.internal_token_file),
+        &config.internal_token,
+    ) {
+        tracing::warn!(
+            "Couldn't write the internal token to {} ({e}): preview.sh won't be able to \
+             fetch repo secrets. Set INTERNAL_TOKEN_FILE to a writable path if you need it.",
+            config.internal_token_file
+        );
+    }
 
     let state = AppState {
         config: Arc::new(config),
@@ -241,16 +256,9 @@ async fn main() -> anyhow::Result<()> {
     let index_html = std::fs::read_to_string(format!("{static_dir}/index.html"))
         .unwrap_or_else(|_| "<h1>index.html not found</h1>".into());
 
-    // Internal routes (localhost-only, not behind /api so Caddy won't proxy them)
-    let internal = Router::new()
-        .route(
-            "/internal/secrets/{owner}/{repo}",
-            get(secrets::internal_list_secrets),
-        )
-        .route(
-            "/internal/preview-logs/{slug}",
-            get(ws::internal_preview_logs),
-        );
+    // Internal routes for preview.sh and containers, each behind its guard
+    // (see internal.rs). Caddy answers /internal/* with a 404.
+    let internal = internal::routes(&state);
 
     // Recover tasks that were in-progress before the server restarted
     tasks::recover_interrupted_tasks(

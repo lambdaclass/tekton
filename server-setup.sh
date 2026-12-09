@@ -581,7 +581,13 @@ info "Writing webhook Caddy route..."
 cat > /etc/caddy/previews/webhook.caddy << CADDYEOF
 webhook.${DOMAIN} {
     import cloudflare_tls
-    reverse_proxy localhost:3100
+    # /internal/* is for preview.sh, which calls the webhook directly.
+    handle /internal/* {
+        respond 404
+    }
+    handle {
+        reverse_proxy localhost:3100
+    }
 }
 CADDYEOF
 success "Caddy webhook route written."

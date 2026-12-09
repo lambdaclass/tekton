@@ -36,6 +36,10 @@ pub struct Config {
     /// Mints the tokens for task branches, commits and intake PRs. `None` when unconfigured.
     pub github_app: Option<Arc<GitHubApp>>,
     pub prometheus_url: String,
+    /// Where the dashboard writes `internal_token` at startup, root-only, for `preview.sh`.
+    pub internal_token_file: String,
+    /// Random per-run token that `/internal/secrets` requires (see `internal.rs`).
+    pub internal_token: String,
 }
 
 impl Config {
@@ -84,7 +88,43 @@ impl Config {
             github_app: GitHubApp::from_env()?,
             prometheus_url: env::var("PROMETHEUS_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:9090".into()),
+            internal_token_file: env::var("INTERNAL_TOKEN_FILE")
+                .unwrap_or_else(|_| crate::internal::DEFAULT_TOKEN_FILE.into()),
+            internal_token: crate::internal::generate_token(),
         })
+    }
+
+    /// A config for tests that never reaches outside the process.
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self {
+            listen_addr: "127.0.0.1:0".into(),
+            database_url: "postgres://localhost:1/unused".into(),
+            jwt_secret: "test-jwt-secret".into(),
+            github_client_id: "test-client-id".into(),
+            github_client_secret: "test-client-secret".into(),
+            github_redirect_uri: "http://localhost:3200/api/auth/callback".into(),
+            github_org: "testorg".into(),
+            preview_domain: "example.com".into(),
+            allowed_repos: vec![],
+            preview_bin: "/nonexistent/preview".into(),
+            agent_bin: "/nonexistent/agent".into(),
+            mirror_dir: "/nonexistent/mirrors".into(),
+            static_dir: "./static".into(),
+            claude_bin: "/nonexistent/claude".into(),
+            claude_config_dir: "/nonexistent/claude-config".into(),
+            chromium_bin: "/nonexistent/chromium".into(),
+            secrets_encryption_key: "test-encryption-key-32-chars-ok!".into(),
+            intake_enabled: false,
+            intake_max_global_concurrent: 10,
+            github_webhook_secret: String::new(),
+            slack_api_url: "http://127.0.0.1:1".into(),
+            github_api_url: "http://127.0.0.1:1".into(),
+            github_app: None,
+            prometheus_url: "http://127.0.0.1:1".into(),
+            internal_token_file: "/nonexistent/internal-token".into(),
+            internal_token: crate::internal::generate_token(),
+        }
     }
 }
 

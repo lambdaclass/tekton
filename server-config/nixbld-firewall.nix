@@ -15,7 +15,7 @@ in
 
   # Nix builds of a repo's (untrusted) preview-config.nix run as nixbld users,
   # and fixed-output builds share the host network. Keep them off loopback
-  # (/internal/secrets, /internal/token and Caddy's admin API trust it), the
+  # (/internal/preview-logs, /internal/token and Caddy's admin API trust it), the
   # containers, and private and metadata addresses (also through NAT64, which
   # maps IPv4 into 64:ff9b::/96 and 64:ff9b:1::/48). There's no DNS exception:
   # servers use public resolvers (host.nix). preview.sh refuses to build

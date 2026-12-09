@@ -86,7 +86,7 @@ preview build myorg/myapp feature-branch
 1. `preview create` fetches `preview-config.nix` from the repo at the given branch (via GitHub API, cached by commit SHA)
 2. Tekton runs `nix build` to build the NixOS container closure and extract `system.build.previewMeta` (routing, service names, DB mode, host secrets). The config is evaluated in Nix's restricted mode, as a throwaway unprivileged user; see [Untrusted configs](#untrusted-configs)
 3. The container is created with `nixos-container create`, given a static IP on `10.100.0.0/24`
-4. Tekton writes `/etc/preview.env` into the container filesystem before it boots: preview metadata (`PREVIEW_REPO_URL`, `PREVIEW_BRANCH`, `PREVIEW_HOST`, `PREVIEW_URL`, forwarded host secrets)
+4. Tekton writes `/etc/preview.env` into the container filesystem before it boots: preview metadata (`PREVIEW_REPO_URL`, `PREVIEW_BRANCH`, `PREVIEW_HOST`, `PREVIEW_URL`, forwarded host secrets) and the repo's secrets from the dashboard's admin panel, fetched from `/internal/secrets` with the token the dashboard keeps in `/run/dashboard/internal-token` (see [Internal routes](deployment-guide.md#internal-routes))
 5. The container starts and tekton sends the branch's code in (see [Code delivery](#code-delivery)); then the repo's `setupService` clones/builds the app, and `appServices` run the live process(es)
 6. Caddy is configured with routes from `previewMeta.routes` to proxy the subdomain to the container
 

@@ -104,7 +104,14 @@
 
         dashboard.${config.tekton.domain} {
           import cloudflare_tls
-          reverse_proxy localhost:3200
+          # /internal/* is for preview.sh and agent containers, which call
+          # the dashboard directly. Proxied requests come from localhost too.
+          handle /internal/* {
+            respond 404
+          }
+          handle {
+            reverse_proxy localhost:3200
+          }
         }
 
         import /etc/caddy/previews/*.caddy
@@ -176,6 +183,11 @@
         RestartSec = 5;
         EnvironmentFile = "/var/secrets/dashboard.env";
         WorkingDirectory = "/opt/dashboard";
+        # /run/dashboard holds the token preview.sh needs for /internal/secrets
+        # (root, 0600). The dashboard creates the directory itself if missing;
+        # this also clears a stale token when it stops.
+        RuntimeDirectory = "dashboard";
+        RuntimeDirectoryMode = "0700";
       };
     };
 

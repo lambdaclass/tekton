@@ -12,6 +12,8 @@ PREVIEW_DIR="/var/lib/preview-deploys"
 CADDY_DIR="/etc/caddy/previews"
 FLAKE_DIR="/etc/nixos"
 SECRETS_FILE="/var/secrets/preview.env"
+# Written by the dashboard at startup (root, 0600); /internal/secrets requires it.
+INTERNAL_TOKEN_FILE="${INTERNAL_TOKEN_FILE:-/run/dashboard/internal-token}"
 SUBNET_PREFIX="10.100"
 CONFIG_CACHE_DIR="$PREVIEW_DIR/.config-cache"
 CLOSURE_CACHE_DIR="$PREVIEW_DIR/.closure-cache"
@@ -978,9 +980,18 @@ write_env_files() {
             done < <(jq -r '.hostSecrets[]' "$meta_file")
         fi
 
-        # Append secrets from the dashboard DB (admin panel).
-        local db_secrets
-        db_secrets=$(curl -sf "http://127.0.0.1:3200/internal/secrets/${repo}" 2>/dev/null || true)
+        # Append secrets from the dashboard DB (admin panel). Not fatal: the
+        # preview still starts, without them, so a dashboard restart doesn't
+        # break previews of repos that have none. The header goes through
+        # stdin so the token stays out of the process list.
+        local db_secrets="" internal_token=""
+        if ! internal_token=$(cat "$INTERNAL_TOKEN_FILE" 2>/dev/null) || [[ -z "$internal_token" ]]; then
+            warn "Can't read the dashboard's internal token ($INTERNAL_TOKEN_FILE; is the dashboard running?): starting without the repo's admin-panel secrets" >&2
+        elif ! db_secrets=$(curl -sf -H @- "http://127.0.0.1:3200/internal/secrets/${repo}" \
+                <<<"Authorization: Bearer ${internal_token}" 2>/dev/null); then
+            warn "Couldn't fetch the repo's admin-panel secrets from the dashboard: starting without them" >&2
+            db_secrets=""
+        fi
         if [[ -n "$db_secrets" ]]; then
             echo "$db_secrets"
         fi

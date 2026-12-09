@@ -427,6 +427,7 @@ ALLOWED_REPOS=yourorg/repo1,yourorg/repo2
 PREVIEW_BIN=/run/current-system/sw/bin/preview
 AGENT_BIN=/run/current-system/sw/bin/agent
 # MIRROR_DIR=/var/lib/dashboard/mirrors   # optional: host-side bare mirrors of task repos
+# INTERNAL_TOKEN_FILE=/run/dashboard/internal-token   # optional: see "Internal routes"
 STATIC_DIR=/opt/dashboard/static
 GITHUB_APP_ID=<app-id>
 GITHUB_APP_INSTALLATION_ID=<installation-id>
@@ -434,6 +435,14 @@ GITHUB_APP_PRIVATE_KEY_PATH=/var/secrets/github-app.pem
 ```
 
 The `GITHUB_APP_*` variables are required on a server: tasks fail without them. Leave all three out only in local development and tests, which never push. Setting only some of them, or a key the dashboard can't read, stops it from starting.
+
+#### Internal routes
+
+The dashboard serves `/internal/*` for callers on the host. Caddy answers those paths with a 404 on `dashboard.DOMAIN`, and the dashboard refuses any request that carries proxy headers or doesn't come straight from loopback (for `/internal/preview-logs`, also from containers on `10.100.0.0/16`).
+
+`/internal/secrets/{owner}/{repo}` returns a repo's decrypted secrets, so it also requires `Authorization: Bearer <token>`. At every start the dashboard writes a new random token to `INTERNAL_TOKEN_FILE` (default `/run/dashboard/internal-token`, root-only, `0600`), and `preview` reads it from there. If the dashboard can't write the file it logs a warning and keeps running (as in local development), and `preview` then starts previews without their admin-panel secrets, with a warning.
+
+`/internal/preview-logs/{slug}` takes no token, because agent containers call it.
 
 #### Secrets encryption key
 
@@ -470,7 +479,7 @@ Just the raw token string, no newlines or quotes.
 A repo's `preview-config.nix` is untrusted code (an agent can write it), and the host runs it: `preview` evaluates and builds it to make the container. Without isolation it could read the GitHub App key, `SECRETS_ENCRYPTION_KEY` or any other host secret, and copy it into the world-readable `/nix/store` or send it out. Two layers prevent that:
 
 - **Evaluation.** As root, `preview` resolves the trusted inputs: nixpkgs from `/etc/nixos/flake.lock`, as a locked store path (read from the lock file directly, so `/etc/nixos` itself is never copied into the store), and the config, added to the store with `nix-store --add`. Then it evaluates through `systemd-run` as a throwaway `DynamicUser`, with an empty environment, Nix's `restrict-eval` on and `allowed-uris` empty, and no network (`IPAddressDeny=any`, Unix sockets only). Its root directory is an empty, per-run directory, with only `/nix/store` and the nix-daemon socket bound in. That's an allowlist, so no host file is visible: not `/var/secrets`, `/opt`, `/etc/nix` or anything else. Restricted evaluation alone isn't enough, because `builtins.getFlake "path:/some/dir"` still copies any directory the evaluator can read into the store. The evaluation is capped at 6 GB of memory, 512 tasks and one hour. The closures are the same as before the isolation.
-- **Builds.** They run in nix-daemon's sandbox as `nixbld` users. Fixed-output builds share the host network, so the `tekton-nixbld` firewall chain (`server-config/nixbld-firewall.nix`, imported by `configuration.nix`) rejects their traffic to loopback (the dashboard's `/internal/secrets`, the webhook's `/internal/token` and Caddy's admin API trust loopback), and to private and link-local addresses (containers, cloud metadata), including through NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`). There's no DNS exception, because servers use public resolvers: the `host.nix` that `server-setup.sh` writes pins 1.1.1.1 and 1.0.0.1, and Hetzner Cloud's DHCP hands out public ones. A server using a resolver on loopback or a private address would need one. The chain is filled with one `iptables-restore` batch per address family, so a firewall start or reload never leaves it empty while a build is running. Stopping the firewall leaves the chain in place, so builds stay restricted. The chain only filters IP traffic: fixed-output builds can still connect to abstract Unix sockets in the host's network namespace (on a stock server, only udevd's internal one).
+- **Builds.** They run in nix-daemon's sandbox as `nixbld` users. Fixed-output builds share the host network, so the `tekton-nixbld` firewall chain (`server-config/nixbld-firewall.nix`, imported by `configuration.nix`) rejects their traffic to loopback (the dashboard's `/internal/preview-logs`, the webhook's `/internal/token` and Caddy's admin API trust loopback; the dashboard's `/internal/secrets` also needs a root-only token), and to private and link-local addresses (containers, cloud metadata), including through NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`). There's no DNS exception, because servers use public resolvers: the `host.nix` that `server-setup.sh` writes pins 1.1.1.1 and 1.0.0.1, and Hetzner Cloud's DHCP hands out public ones. A server using a resolver on loopback or a private address would need one. The chain is filled with one `iptables-restore` batch per address family, so a firewall start or reload never leaves it empty while a build is running. Stopping the firewall leaves the chain in place, so builds stay restricted. The chain only filters IP traffic: fixed-output builds can still connect to abstract Unix sockets in the host's network namespace (on a stock server, only udevd's internal one).
 
 The chain matches builds by the `nixbld` group, so the module also pins `sandbox = true` and `sandbox-fallback = false` (both NixOS defaults). `preview` refuses to build if any rule of the chain is missing, or if builds might not run sandboxed as `nixbld` users: `sandbox` off, `sandbox-fallback` on, `build-users-group` not `nixbld`, or `auto-allocate-uids` on.
 
