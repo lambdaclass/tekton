@@ -1612,7 +1612,17 @@ sleep_preview() {
     info "Stopping container '$slug'..."
     # Not a plain `nixos-container stop`: an open `preview logs --follow` would
     # hang it and leave a stale machined registration (see "Container lifecycle").
-    stop_container "$slug" || return 1
+    if ! stop_container "$slug"; then
+        # It fails only if the container is still up. Route it back to the app
+        # and clear the mark, so it keeps serving and the next sleep-idle run
+        # tries again (it skips previews marked asleep). If Caddy can't be
+        # reloaded, the waker keeps the route, and its wake fixes things up.
+        if write_caddy_config "$slug" "$local_ip" "$domain" "$meta_file" awake; then
+            rm -f "$SLEEP_DIR/$slug"
+        fi
+        error "Couldn't stop container '$slug'; it keeps running, and will be retried."
+        return 1
+    fi
 }
 
 # Starts the container and its services, waits for the app (unless "nowait"),
