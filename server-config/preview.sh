@@ -1037,6 +1037,13 @@ container_init_pids() {
     cat -- "/sys/fs/cgroup${cg}/payload/init.scope/cgroup.procs" 2>/dev/null || true
 }
 
+# Succeeds if the PID is one of the list's lines. Pure bash, since grep isn't
+# among the wrapper's runtime inputs.
+# Args: pid list
+pid_in_list() {
+    [[ $'\n'"$2"$'\n' == *$'\n'"$1"$'\n'* ]]
+}
+
 # Succeeds if the process is in the container unit's cgroup, or was in it when
 # that cgroup was deleted (an old init that hasn't finished exiting).
 # Args: pid slug
@@ -1053,11 +1060,9 @@ in_container_cgroup() {
 # of machined's Leader, which is the old init when a stop didn't finish.
 # Args: slug
 kill_container_intruders() {
-    local slug="$1" pid id path kind ppid host_pid host_mnt kill_bin
+    local slug="$1" pid id path kind ppid host_pid host_mnt
     local -a roots=() pids=() desc=()
     local -A target=() victims=()
-    # util-linux kill, not the builtin: its --timeout signals through a pidfd.
-    kill_bin=$(type -P kill) || { warn "No kill binary on PATH; not killing processes left in '$slug'." >&2; return 0; }
     readarray -t roots < <(container_init_pids "$slug")
     pid=$(machine_leader "$slug")
     [[ -n "$pid" ]] && roots+=("$pid")
@@ -1100,18 +1105,12 @@ kill_container_intruders() {
         desc+=("${pid}:$(cat "/proc/$pid/comm" 2>/dev/null || echo '?')")
     done
     warn "Killing processes left in container '$slug' by nixos-container run: ${desc[*]}" >&2
-    # A stopped nsenter only acts on TERM once continued.
-    "$kill_bin" --signal CONT -- "${pids[@]}" 2>/dev/null || true
-    # TERM, then KILL after 5s, both through one pidfd per process, so a PID
-    # reused in between can't get the KILL. (A PID reused between the /proc scan
-    # and the pidfd's opening still could; that window is microseconds.) One
-    # kill per process, in parallel, since each waits for its own.
-    local -a jobs=()
-    for pid in "${pids[@]}"; do
-        "$kill_bin" --signal TERM --timeout 5000 KILL -- "$pid" 2>/dev/null &
-        jobs+=("$!")
-    done
-    wait "${jobs[@]}" || true
+    # KILL right away rather than TERM first: waiting between the two is what
+    # would let an exited process's PID be reused before the KILL. What's left is
+    # the moment between the /proc scan and this kill, which a pidfd wouldn't
+    # close either (it would be opened after the scan too). KILL also ends a
+    # stopped nsenter without continuing it.
+    kill -KILL "${pids[@]}" 2>/dev/null || true
     return 0
 }
 
@@ -1255,7 +1254,7 @@ check_machine_leader() {
     init_pids=$(container_init_pids "$slug")
     # init.scope can briefly hold other PIDs while the container boots, and the
     # file isn't ordered, so look for the leader anywhere in it.
-    if [[ -n "$leader" && -n "$init_pids" ]] && ! grep -qx -- "$leader" <<< "$init_pids"; then
+    if [[ -n "$leader" && -n "$init_pids" ]] && ! pid_in_list "$leader" "$init_pids"; then
         error "Container '$slug' has a stale systemd-machined registration (Leader $leader, but its init is $(head -1 <<< "$init_pids"))."
         error "Run 'preview restart $slug' to clear the registration and start it again."
         return 1
@@ -1289,7 +1288,7 @@ check_machine_leader() {
         return 1
     fi
     # The check above, for a Leader that was missing on the first read.
-    if ! grep -qx -- "$leader" <<< "$init_pids"; then
+    if ! pid_in_list "$leader" "$init_pids"; then
         error "Container '$slug' has a stale systemd-machined registration (Leader $leader, but its init is $(head -1 <<< "$init_pids"))."
         error "Run 'preview restart $slug' to clear the registration and start it again."
         return 1
