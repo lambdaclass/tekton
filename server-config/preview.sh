@@ -286,6 +286,26 @@ valid_slug() {
     [[ "$1" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
 }
 
+# A preview's .meta comes from the repo's preview-config.nix, which is
+# untrusted (see "Untrusted configs" in docs/preview-deployments.md), so its
+# values are checked before they reach a host-side command, URL or Caddy file.
+valid_port() {
+    [[ "$1" =~ ^[0-9]{1,5}$ ]] && [[ $((10#$1)) -ge 1 && $((10#$1)) -le 65535 ]]
+}
+
+# DNS labels joined by dots, e.g. "admin" or "app.landing".
+valid_host_prefix() {
+    [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]]
+}
+
+valid_route_path() {
+    [[ "$1" =~ ^/[A-Za-z0-9._~/*-]*$ ]]
+}
+
+valid_unit_name() {
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.@:-]*$ ]]
+}
+
 # Serialises create/update/destroy of one preview. The dashboard and the
 # webhook can run them at once, and the code sync that finishes last would
 # otherwise win even with an older commit. Held until the script exits, on fd
@@ -873,6 +893,11 @@ generate_caddy_route_blocks() {
         path=$(echo "$route" | jq -r '.path')
         port=$(echo "$route" | jq -r '.port')
         strip_prefix=$(echo "$route" | jq -r '.stripPrefix // false')
+        # This writes into a Caddy file, so warnings go to stderr.
+        if ! valid_route_path "$path" || ! valid_port "$port"; then
+            warn "Skipping a route with an invalid path or port in ${meta_file}: ${route:0:100}" >&2
+            continue
+        fi
 
         if [[ "$path" == "/" ]]; then
             # Catch-all: wrapped in handle { } so it participates in Caddy's
@@ -951,6 +976,11 @@ write_caddy_config() {
         for ((i=0; i<n_extra; i++)); do
             local prefix
             prefix=$(jq -r ".extraHosts[${i}].prefix" "$meta_file")
+            # It becomes a hostname and a log file name.
+            if ! valid_host_prefix "$prefix"; then
+                warn "Skipping extra host with invalid prefix '${prefix:0:64}' in ${meta_file}." >&2
+                continue
+            fi
             echo ""
             echo "${prefix}-${slug}.${domain} {"
             echo "    import cloudflare_tls"
@@ -1366,6 +1396,15 @@ start_container_services() {
     setup_service=$(jq -r '.setupService' "$meta_file")
     local -a app_services
     readarray -t app_services < <(jq -r '.appServices[]' "$meta_file")
+    # They go to systemctl as arguments: unit names only, never options
+    # (`--host=...` would make it ssh out). Wake runs this on any visit.
+    local unit
+    for unit in "$setup_service" "${app_services[@]}"; do
+        if ! valid_unit_name "$unit"; then
+            error "'$slug' has an invalid service name in ${meta_file}: '${unit:0:64}'"
+            return 1
+        fi
+    done
 
     # `nixos-container start` returns before the container's network is usable;
     # setup services that download dependencies fail with "Could not resolve host".
@@ -1384,7 +1423,7 @@ start_container_services() {
     fi
 
     # --no-block queues the jobs and returns, instead of waiting for setup to finish.
-    if ! container_run "$slug" -- systemctl start --no-block "$setup_service" "${app_services[@]}"; then
+    if ! container_run "$slug" -- systemctl start --no-block -- "$setup_service" "${app_services[@]}"; then
         error "Failed to start services for '$slug': $setup_service ${app_services[*]}"
         return 1
     fi
@@ -1461,12 +1500,21 @@ parse_duration() {
 setup_service_state() {
     local slug="$1" setup
     setup=$(jq -r '.setupService' "$PREVIEW_DIR/${slug}.meta")
-    timeout 30 systemctl --machine="$slug" show -p ActiveState --value "$setup" </dev/null 2>/dev/null || true
+    # Runs as root on the host: not an option (e.g. --host=...), only a unit.
+    valid_unit_name "$setup" || return 0
+    timeout 30 systemctl --machine="$slug" show -p ActiveState --value -- "$setup" </dev/null 2>/dev/null || true
 }
 
 # Prints every container port the preview's routes use, one per line.
 route_ports() {
-    jq -r '[.routes[].port] + [(.extraHosts // [])[].routes[].port] | unique | .[]' "$1"
+    local port
+    while IFS= read -r port; do
+        if valid_port "$port"; then
+            echo "$port"
+        else
+            warn "Ignoring invalid route port '${port:0:32}' in $1." >&2
+        fi
+    done < <(jq -r '[.routes[].port] + [(.extraHosts // [])[].routes[].port] | unique | .[]' "$1")
 }
 
 # Whether Caddy has a connection open to the app, e.g. a WebSocket or an SSE
@@ -1497,6 +1545,7 @@ caddy_has_access_log() {
 wait_for_app() {
     local ip="$1" meta_file="$2" seconds="$3" main_port grace
     main_port=$(jq -r '[.routes[] | select(.path == "/") | .port][0] // .routes[0].port // empty' "$meta_file")
+    valid_port "$main_port" || main_port=""
     if [[ -n "$main_port" ]]; then
         wait_for_ports "$ip" "$seconds" "$main_port" || return 1
     fi
@@ -1952,7 +2001,13 @@ cmd_destroy() {
     # Empty the access logs rather than delete them: Caddy keeps them open after
     # the site is gone, and would go on writing to the deleted file for a new
     # preview with this slug, which would then look idle however busy it is.
-    truncate -c -s 0 -- "$CADDY_LOG_DIR/${slug}@"*
+    # Root here, in a directory caddy owns: don't follow a link it planted.
+    local log
+    for log in "$CADDY_LOG_DIR/${slug}@"*; do
+        if [[ -f "$log" && ! -L "$log" ]]; then
+            truncate -s 0 -- "$log"
+        fi
+    done
 
     nixos-container destroy "$slug"
     # Clean up stale veth interface if the kernel didn't remove it
@@ -2071,7 +2126,7 @@ cmd_update() {
         local SETUP_SERVICE
         local -a APP_SERVICES
         read_service_names "$slug"
-        container_run "$slug" -- systemctl restart "$SETUP_SERVICE" "${APP_SERVICES[@]}" \
+        container_run "$slug" -- systemctl restart -- "$SETUP_SERVICE" "${APP_SERVICES[@]}" \
             || fatal "Failed to restart services in '$slug'."
 
         # Record the commit only now, so a failed update is retried by the next one.
