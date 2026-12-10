@@ -124,7 +124,7 @@ A preview gets looked at for a few minutes and then sits idle, holding its memor
 
 ## GitHub Webhook Integration
 
-Previews are opt-in. A PR gets a preview only while it has the `preview` label. Once it has one, the webhook server updates and destroys it in response to GitHub PR events. Create the `preview` label in each repo that uses previews.
+The webhook server automatically creates, updates, and destroys previews in response to GitHub PR events. Every open PR gets a preview; idle ones are put to sleep (see [Sleeping previews](#sleeping-previews)).
 
 ### Setup
 
@@ -138,10 +138,8 @@ Previews are opt-in. A PR gets a preview only while it has the `preview` label. 
 2. **Webhook behavior**:
    | PR Event | Action |
    |----------|--------|
-   | `labeled` with `preview` (open PR) | Creates a new preview, adds preview URL to PR description |
-   | `opened` / `reopened` with the `preview` label already on it | Same as above |
-   | `unlabeled` (`preview` removed) | Destroys the preview |
-   | `synchronize` (new push) | Pulls latest code and rebuilds, if the PR has a preview |
+   | `opened` / `reopened` | Creates a new preview, adds preview URL to PR description |
+   | `synchronize` (new push) | Pulls latest code and rebuilds; creates the preview if the PR has none |
    | `closed` | Destroys the preview, if the PR has one |
 
    Events for the same PR are handled one at a time, in order.
