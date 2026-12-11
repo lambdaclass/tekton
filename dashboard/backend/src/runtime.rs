@@ -44,6 +44,8 @@ impl AgentRuntime {
 /// The env var the maki and omp config files read the key from, so the key itself is never
 /// written to a file in the container.
 pub const KEY_VAR: &str = "TEKTON_LLM_API_KEY";
+/// Keeps omp from sending tool-issue reports or OpenTelemetry data anywhere.
+const OMP_ENV: &str = "PI_AUTO_QA=0 OTEL_SDK_DISABLED=true";
 /// The provider slug in the maki and omp config files: models are `tekton/<model>`.
 const PROVIDER: &str = "tekton";
 /// Context window assumed when the provider config doesn't give one.
@@ -172,7 +174,7 @@ pub fn agent_command(
         AgentRuntime::Omp => {
             let cont = if resume { "--continue " } else { "" };
             format!(
-                "{prelude} export {KEY_VAR}={key} && cd /home/agent/repo && omp -p --mode json \
+                "{prelude} export {KEY_VAR}={key} {OMP_ENV} && cd /home/agent/repo && omp -p --mode json \
                  --yolo --model {model} --thinking medium \
                  --append-system-prompt {sys} {cont}{prompt}",
                 key = shq(&ai.api_key),
