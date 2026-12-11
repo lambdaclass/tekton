@@ -223,6 +223,9 @@ deploy_webhook() {
 #   switch <stage> <system>  install the staged files and activate exactly the
 #                            staged build; exits 3 if the new system went live
 #                            but some units failed
+#   install <stage> <system> install the staged files without switching, when
+#                            the system is the one already running but files
+#                            only the agent closure or the scripts read changed
 #   discard <stage>          drop a staging dir that won't be switched to
 NIX_REMOTE=$(cat <<'REMOTE'
 set -euo pipefail
@@ -274,11 +277,22 @@ stage)
         done
     fi
     ;;
-switch)
+switch|install)
     stage=$2 system=$3
     if [ "$(readlink -f "$stage.system")" != "$system" ]; then
         echo "The staged build at $stage is not $system; nothing was switched." >&2
         exit 1
+    fi
+    if [ "$mode" = install ]; then
+        changed=0
+        for f in "${files[@]}"; do
+            if [ -e "$stage/$f" ] && ! cmp -s "$stage/$f" "/etc/nixos/$f"; then changed=1; fi
+        done
+        if [ "$changed" = 0 ]; then
+            rm -rf "$stage" "$stage.system"
+            echo "The files in /etc/nixos are already these." >&2
+            exit 0
+        fi
     fi
     # The build used a copy of /etc/nixos. If a file this deploy doesn't
     # replace (host.nix, say) changed since, the files on disk would no longer
@@ -308,6 +322,12 @@ switch)
     for f in "${files[@]}"; do
         if [ -e "$stage/$f" ]; then cp -a "$stage/$f" "/etc/nixos/$f"; fi
     done
+    if [ "$mode" = install ]; then
+        trap - ERR
+        rm -rf "$stage" "$stage.system"
+        echo "Installed the new files in /etc/nixos; the running system is unchanged." >&2
+        exit 0
+    fi
     nix-env -p "$profile" --set "$system"
     trap - ERR
     # What nixos-rebuild switch does after building: run the switch in its own
@@ -377,7 +397,9 @@ deploy_nix_staged() {
     fi
 
     if [[ "$system" == "$current" ]]; then
-        nix_remote discard "$stage"
+        # The agent closure and the scripts read flake.nix, flake.lock, agent.sh and
+        # preview.sh from /etc/nixos, so a change only they see must still land there.
+        nix_remote install "$stage" "$system" || error "Installing the new files failed; nothing on the server was changed."
         success "NixOS system unchanged; nothing to switch."
         return
     fi
