@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::agent_report::{self, AgentReport, CloseAs, Outcome};
 use crate::auth::{self, AuthUser, MemberUser};
 use crate::config::Config;
 use crate::error::AppError;
@@ -1064,8 +1065,8 @@ async fn run_task_pipeline(
     .await?;
     if outcome == PushOutcome::Pushed {
         save_system_message(db, task_id, "Changes pushed and preview updated ✓").await?;
-        maybe_auto_open_pr(ctx, created_by, &tx).await;
     }
+    after_intake_turn(ctx, &agent_name, outcome, created_by, &tx).await;
 
     // Step 4: Follow-up loop
     follow_up_loop(
@@ -1324,6 +1325,78 @@ async fn run_claude_continue(
         shq(AGENT_SYSTEM_PROMPT)
     );
     shell::agent_exec_claude_streaming(agent_name, &claude_cmd, tx).await
+}
+
+/// How long the report may take. It took 6s on staging.
+const REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Lines of `git diff --stat` shown to the report, counted from the end (the summary line).
+const REPORT_DIFF_STAT_LINES: usize = 60;
+
+/// The agent's report on its turn (#208), and whether the branch differs from its base.
+struct TurnReport {
+    branch_has_changes: bool,
+    run: agent_report::ReportRun,
+}
+
+/// Ask a second Claude in the agent's container for a report on the turn. It resumes a fork
+/// of the agent's session, so it knows what was done, but it has no tools and saves no
+/// session: the next `--continue` still resumes the agent's own.
+async fn run_agent_report(
+    ai: &settings::UserAiConfig,
+    agent_name: &str,
+    base_branch: &str,
+) -> TurnReport {
+    // The working tree against the base, so changes count whether or not they were pushed.
+    let diff_stat = match shell::agent_exec_capture(
+        agent_name,
+        &format!(
+            "cd /home/agent/repo && git diff --stat {}",
+            shq(&format!("origin/{base_branch}"))
+        ),
+    )
+    .await
+    {
+        Ok(stat) => stat,
+        Err(e) => {
+            return TurnReport {
+                // Unknown, so nothing that needs an unchanged branch can happen.
+                branch_has_changes: true,
+                run: agent_report::ReportRun::failed(agent_report::ReportError::Exec(
+                    e.to_string(),
+                )),
+            };
+        }
+    };
+    let lines: Vec<&str> = diff_stat.lines().collect();
+    let diff_stat = lines[lines.len().saturating_sub(REPORT_DIFF_STAT_LINES)..].join("\n");
+
+    let cmd = format!(
+        "source /home/agent/.env.sh 2>/dev/null ; {} && cd /home/agent/repo && \
+         claude --continue --fork-session --no-session-persistence --tools '' \
+         --output-format json --json-schema {} -p {} < /dev/null",
+        claude_auth_env(ai),
+        shq(&agent_report::schema()),
+        shq(&agent_report::prompt(&diff_stat)),
+    );
+    let run = match shell::agent_exec_output(agent_name, &cmd, REPORT_TIMEOUT).await {
+        Ok(out) if !out.stdout.is_empty() => {
+            agent_report::parse_cli_output(&String::from_utf8_lossy(&out.stdout))
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let tail: Vec<&str> = stderr.lines().rev().take(5).collect();
+            agent_report::ReportRun::failed(agent_report::ReportError::Exec(format!(
+                "{}: {}",
+                out.status,
+                tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
+            )))
+        }
+        Err(e) => agent_report::ReportRun::failed(agent_report::ReportError::Exec(e.to_string())),
+    };
+    TurnReport {
+        branch_has_changes: !diff_stat.trim().is_empty(),
+        run,
+    }
 }
 
 /// Save Claude's text response as a chat message so it appears in the UI.
@@ -1781,8 +1854,8 @@ async fn follow_up_loop(
         .await?;
         if outcome == PushOutcome::Pushed {
             save_system_message(db, task_id, "Changes pushed and preview updated ✓").await?;
-            maybe_auto_open_pr(ctx, created_by, tx).await;
         }
+        after_intake_turn(ctx, agent_name, outcome, created_by, tx).await;
 
         update_task_status(db, task_id, "awaiting_followup", None).await?;
         let _ = tx.send("[STATUS] Waiting for more follow-up messages...".to_string());
@@ -2057,24 +2130,39 @@ fn safe_url(url: &str) -> bool {
 struct IntakeOrigin {
     requested_by: Option<String>,
     source_url: Option<String>,
+    /// The source issue's number in the task's repo, when it is a GitHub issue there.
+    issue_number: Option<u64>,
 }
 
 /// `None` for tasks that didn't come from intake.
 async fn intake_origin(db: &PgPool, task_id: &str) -> Result<Option<IntakeOrigin>, AppError> {
-    let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
-        "SELECT t.source_type, t.requested_by, i.external_url FROM tasks t \
-         LEFT JOIN intake_issues i ON i.id = t.intake_issue_id WHERE t.id = $1",
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT t.source_type, t.requested_by, i.external_url, \
+         CASE WHEN s.provider = 'github' AND s.target_repo = t.repo THEN i.external_id END \
+         FROM tasks t \
+         LEFT JOIN intake_issues i ON i.id = t.intake_issue_id \
+         LEFT JOIN intake_sources s ON s.id = i.source_id \
+         WHERE t.id = $1",
     )
     .bind(task_id)
     .fetch_optional(db)
     .await?;
     Ok(match row {
-        Some((source_type, requested_by, source_url))
+        Some((source_type, requested_by, source_url, issue))
             if is_intake_source_type(source_type.as_deref()) =>
         {
             Some(IntakeOrigin {
                 requested_by,
                 source_url,
+                issue_number: issue.and_then(|n| n.parse().ok()).filter(|&n| n > 0),
             })
         }
         _ => None,
@@ -3723,7 +3811,7 @@ pub async fn create_pr(
     // The person who clicks Create PR opens it with their own token, so GitHub won't let
     // them approve it themselves.
     let token = auth::github_token_for(&state, &user.0.sub).await?;
-    open_pr_for_task(&state.db, &state.config, &token, &task, &user.0.sub).await?;
+    open_pr_for_task(&state.db, &state.config, &token, &task, &user.0.sub, None).await?;
 
     let updated_task = fetch_task(&state.db, &id)
         .await?
@@ -3803,50 +3891,36 @@ async fn find_open_pr_for_branch(
 
 /// Open a PR for the task's branch with `token` (the clicking user's, or the App's for
 /// intake tasks) and record it on the task, audited as `acting_user`. If GitHub reports that
-/// the branch already has a PR (e.g. the agent opened one), that PR is recorded.
+/// the branch already has a PR (e.g. the agent opened one), that PR is recorded. With
+/// `report`, the agent's report (#208) sets the PR's title and body.
 async fn open_pr_for_task(
     db: &PgPool,
     config: &Config,
     token: &str,
     task: &Task,
     acting_user: &str,
+    report: Option<&AgentReport>,
 ) -> Result<(String, i32), AppError> {
     let branch_name = task
         .branch_name
         .as_deref()
         .ok_or_else(|| AppError::BadRequest("Task has no branch".into()))?;
 
-    // Build PR title from task name or prompt
-    let title = task
-        .name
-        .as_deref()
-        .unwrap_or(&task.prompt)
-        .chars()
-        .take(72)
-        .collect::<String>();
-
-    // Build PR body: gather context and ask Claude to write the description
-    let mut body = generate_pr_body(db, &config.secrets_encryption_key, token, task, acting_user)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("Failed to generate PR body via Claude: {e}, using fallback");
-            format!("## Task\n\n{}", task.prompt)
-        });
-
-    // Append preview URL if one exists for this task
-    if let Some(ref url) = task.preview_url {
-        body.push_str(&format!("\n\n---\n\n🔗 **Preview:** {url}"));
-    }
-    let (requester, source_url) = match intake_origin(db, &task.id).await? {
-        Some(o) => (o.requested_by, o.source_url),
-        None => (task.created_by.clone(), None),
+    let title = match report {
+        Some(r) => r.title.clone(),
+        None => default_pr_title(task),
     };
-    body.push_str(&pr_footer(
-        &config.dashboard_url(),
-        &task.id,
-        requester.as_deref(),
-        source_url.as_deref(),
-    ));
+    let body = match report.filter(|r| !r.body.is_empty()) {
+        Some(r) => r.body.clone(),
+        // No report: gather context and ask Claude to write the description
+        None => generate_pr_body(db, &config.secrets_encryption_key, token, task, acting_user)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("Failed to generate PR body via Claude: {e}, using fallback");
+                format!("## Task\n\n{}", task.prompt)
+            }),
+    };
+    let body = finish_pr_body(db, config, task, body).await?;
 
     // Create PR via GitHub API
     let client = reqwest::Client::new();
@@ -3927,6 +4001,44 @@ async fn open_pr_for_task(
     Ok((pr_url, pr_number))
 }
 
+/// The PR title when there is no report: the task's name, or the start of its prompt.
+fn default_pr_title(task: &Task) -> String {
+    task.name
+        .as_deref()
+        .unwrap_or(&task.prompt)
+        .chars()
+        .take(72)
+        .collect()
+}
+
+/// Add what Tekton itself vouches for to a PR body: the preview, the source issue the PR
+/// closes, and the footer naming the requester and the task.
+async fn finish_pr_body(
+    db: &PgPool,
+    config: &Config,
+    task: &Task,
+    mut body: String,
+) -> Result<String, AppError> {
+    if let Some(ref url) = task.preview_url {
+        body.push_str(&format!("\n\n---\n\n🔗 **Preview:** {url}"));
+    }
+    let origin = intake_origin(db, &task.id).await?;
+    if let Some(n) = origin.as_ref().and_then(|o| o.issue_number) {
+        body.push_str(&format!("\n\nCloses #{n}"));
+    }
+    let (requester, source_url) = match origin {
+        Some(o) => (o.requested_by, o.source_url),
+        None => (task.created_by.clone(), None),
+    };
+    body.push_str(&pr_footer(
+        &config.dashboard_url(),
+        &task.id,
+        requester.as_deref(),
+        source_url.as_deref(),
+    ));
+    Ok(body)
+}
+
 /// Names the requester and links the task, so a PR the App opened can be traced to them.
 fn pr_footer(
     dashboard_url: &str,
@@ -3955,10 +4067,72 @@ fn pr_footer(
     )
 }
 
-/// For intake tasks, open the task's PR in the background once its
-/// branch has commits. Failures are reported on the task but never fail it.
-async fn maybe_auto_open_pr(
+/// What Tekton does after an intake task's turn, from what the push did and the agent's
+/// report (#208). Without a usable report it does what it did before there were reports.
+#[derive(Debug, PartialEq)]
+enum TurnAction {
+    /// Open the PR, with the report's title and body when there is one.
+    OpenPr(Option<AgentReport>),
+    /// Rewrite the open PR's title and body from the report.
+    UpdatePr(AgentReport),
+    /// Comment the reason on the source issue and close it.
+    CloseIssue {
+        close_as: CloseAs,
+        reason: String,
+    },
+    /// Leave the issue for a person, with the agent's reason in the task chat.
+    Note(String),
+    Nothing,
+}
+
+/// Facts Tekton checked itself; the report only picks among what they allow.
+#[derive(Debug, Clone, Copy)]
+struct TurnState {
+    pushed: bool,
+    has_pr: bool,
+    branch_has_changes: bool,
+    has_issue: bool,
+}
+
+fn decide_turn_action(state: TurnState, report: Option<&AgentReport>) -> TurnAction {
+    let Some(report) = report else {
+        return match state {
+            TurnState {
+                pushed: true,
+                has_pr: false,
+                ..
+            } => TurnAction::OpenPr(None),
+            _ => TurnAction::Nothing,
+        };
+    };
+    match report.outcome {
+        // Also on a turn that pushed nothing: the PR still holds the earlier changes.
+        Outcome::Changes if state.has_pr => TurnAction::UpdatePr(report.clone()),
+        Outcome::Changes if state.pushed => TurnAction::OpenPr(Some(report.clone())),
+        // Pushed changes belong in a PR whatever the report says.
+        _ if state.pushed && !state.has_pr => TurnAction::OpenPr(None),
+        _ if state.pushed => TurnAction::Nothing,
+        Outcome::CloseIssue(close_as)
+            if state.has_issue && !state.has_pr && !state.branch_has_changes =>
+        {
+            TurnAction::CloseIssue {
+                close_as,
+                reason: report.reason.clone(),
+            }
+        }
+        // A close that the branch or PR contradicts still explains itself to a person.
+        Outcome::NoChanges | Outcome::CloseIssue(_) => TurnAction::Note(report.reason.clone()),
+        // Claims changes, but nothing was pushed and there is no PR to describe them.
+        Outcome::Changes => TurnAction::Nothing,
+    }
+}
+
+/// After an intake task's turn: ask the agent for its report, then open or update the PR or
+/// close the source issue (#208). Failures are reported on the task but never fail it.
+async fn after_intake_turn(
     ctx: &PipelineCtx<'_>,
+    agent_name: &str,
+    outcome: PushOutcome,
     acting_user: &str,
     tx: &broadcast::Sender<String>,
 ) {
@@ -3968,72 +4142,311 @@ async fn maybe_auto_open_pr(
         task_id,
         ..
     } = ctx;
-    match is_intake_task(db, task_id).await {
-        Ok(true) => {}
-        Ok(false) => return,
+    let origin = match intake_origin(db, task_id).await {
+        Ok(Some(origin)) => origin,
+        Ok(None) => return,
         Err(e) => {
             tracing::warn!("Could not tell whether task {task_id} is an intake task: {e}");
             return;
         }
-    }
+    };
     let task = match fetch_task(db, task_id).await {
-        Ok(Some(task)) if task.pr_url.is_none() => task,
-        Ok(_) => return,
+        Ok(Some(task)) => task,
+        Ok(None) => return,
         Err(e) => {
-            tracing::warn!("Could not load task {task_id} for auto PR: {e}");
+            tracing::warn!("Could not load task {task_id} after its turn: {e}");
             return;
         }
     };
 
+    log_and_send(db, task_id, tx, "[STEP] Asking the agent for its report...");
+    let turn = match task_ai_config(db, &config.secrets_encryption_key, task_id, acting_user).await
+    {
+        Ok(ai) => run_agent_report(&ai, agent_name, &task.base_branch).await,
+        Err(e) => TurnReport {
+            branch_has_changes: true,
+            run: agent_report::ReportRun::failed(agent_report::ReportError::Exec(e.to_string())),
+        },
+    };
+    if let Some(usage) = &turn.run.usage {
+        increment_token_usage(db, task_id, usage).await;
+    }
+    let report = match &turn.run.report {
+        Ok(report) => {
+            log_and_send(
+                db,
+                task_id,
+                tx,
+                &format!("[STEP] Agent report: {:?}", report.outcome),
+            );
+            Some(report)
+        }
+        Err(e) => {
+            log_and_send(
+                db,
+                task_id,
+                tx,
+                &format!("[WARN] No usable agent report ({e}), using defaults."),
+            );
+            None
+        }
+    };
+    let state = TurnState {
+        pushed: outcome == PushOutcome::Pushed,
+        has_pr: task.pr_url.is_some(),
+        branch_has_changes: turn.branch_has_changes,
+        has_issue: origin.issue_number.is_some(),
+    };
+    let action = decide_turn_action(state, report);
+    if let (Some(r), TurnAction::Nothing | TurnAction::OpenPr(None)) = (report, &action) {
+        log_and_send(
+            db,
+            task_id,
+            tx,
+            &format!(
+                "[WARN] Agent report says {:?}, which doesn't match the branch; ignoring it.",
+                r.outcome
+            ),
+        );
+    }
+
+    let issue_number = origin.issue_number;
     let db = db.clone();
     let config = config.clone();
     let acting_user = acting_user.to_string();
     let tx = tx.clone();
     tokio::spawn(async move {
-        log_and_send(&db, &task.id, &tx, "[STEP] Opening pull request...");
-        // Nobody asked for this PR in person, so the App opens it: intake keeps working
-        // whatever happens to the source's run_as_user token.
-        let (db_ref, config_ref, task_ref, user_ref) = (&db, &config, &task, &acting_user);
-        let opened = with_app_token(&config, &task.repo, Access::OPEN_PR, |token| async move {
-            open_pr_for_task(db_ref, config_ref, &token, task_ref, user_ref).await
-        })
-        .await;
-        match opened {
-            Ok((pr_url, _)) => {
-                log_and_send(
-                    &db,
-                    &task.id,
-                    &tx,
-                    &format!("[STEP] Pull request: {pr_url}"),
-                );
-                let _ =
-                    save_system_message(&db, &task.id, &format!("Pull request: {pr_url}")).await;
-            }
-            // No commits yet, or a PR was recorded in the meantime: nothing to do.
-            Err(AppError::BadRequest(msg)) => {
-                log_and_send(
-                    &db,
-                    &task.id,
-                    &tx,
-                    &format!("[STEP] Skipped auto PR: {msg}"),
-                );
-            }
-            Err(e) => {
-                log_and_send(
-                    &db,
-                    &task.id,
-                    &tx,
-                    &format!("[WARN] Auto PR creation failed: {e}"),
-                );
-                let _ = save_system_message(
-                    &db,
-                    &task.id,
-                    &format!("Automatic PR creation failed: {e}. Use Create PR to retry."),
-                )
-                .await;
+        apply_turn_action(&db, &config, &task, &acting_user, &tx, action, issue_number).await;
+    });
+}
+
+/// Carry out `action` on GitHub as the App: nobody asked for intake work in person, so it
+/// keeps working whatever happens to the source's run_as_user token.
+async fn apply_turn_action(
+    db: &PgPool,
+    config: &Config,
+    task: &Task,
+    acting_user: &str,
+    tx: &broadcast::Sender<String>,
+    action: TurnAction,
+    issue_number: Option<u64>,
+) {
+    let task_id = task.id.as_str();
+    match action {
+        TurnAction::Nothing => {}
+        TurnAction::Note(reason) => {
+            let _ = save_system_message(db, task_id, &format!("Agent: {reason}")).await;
+        }
+        TurnAction::OpenPr(report) => {
+            log_and_send(db, task_id, tx, "[STEP] Opening pull request...");
+            let report = report.as_ref();
+            let opened = with_app_token(config, &task.repo, Access::OPEN_PR, |token| async move {
+                open_pr_for_task(db, config, &token, task, acting_user, report).await
+            })
+            .await;
+            match opened {
+                Ok((pr_url, _)) => {
+                    log_and_send(db, task_id, tx, &format!("[STEP] Pull request: {pr_url}"));
+                    let _ =
+                        save_system_message(db, task_id, &format!("Pull request: {pr_url}")).await;
+                }
+                // No commits yet, or a PR was recorded in the meantime: nothing to do.
+                Err(AppError::BadRequest(msg)) => {
+                    log_and_send(db, task_id, tx, &format!("[STEP] Skipped auto PR: {msg}"));
+                }
+                Err(e) => {
+                    log_and_send(
+                        db,
+                        task_id,
+                        tx,
+                        &format!("[WARN] Auto PR creation failed: {e}"),
+                    );
+                    let _ = save_system_message(
+                        db,
+                        task_id,
+                        &format!("Automatic PR creation failed: {e}. Use Create PR to retry."),
+                    )
+                    .await;
+                }
             }
         }
-    });
+        TurnAction::UpdatePr(report) => {
+            let report = &report;
+            let updated = with_app_token(config, &task.repo, Access::OPEN_PR, |token| async move {
+                update_pr_for_task(db, config, &token, task, report).await
+            })
+            .await;
+            match updated {
+                Ok(()) => log_and_send(db, task_id, tx, "[STEP] Updated the pull request."),
+                Err(e) => log_and_send(
+                    db,
+                    task_id,
+                    tx,
+                    &format!("[WARN] Could not update the pull request: {e}"),
+                ),
+            }
+        }
+        TurnAction::CloseIssue { close_as, reason } => {
+            let Some(number) = issue_number else { return };
+            log_and_send(
+                db,
+                task_id,
+                tx,
+                &format!("[STEP] Closing issue #{number}..."),
+            );
+            let closed = close_source_issue(db, config, task, number, close_as, &reason).await;
+            match closed {
+                Ok(()) => {
+                    log_and_send(db, task_id, tx, &format!("[STEP] Closed issue #{number}."));
+                    let _ = save_system_message(
+                        db,
+                        task_id,
+                        &format!("Closed issue #{number}: {reason}"),
+                    )
+                    .await;
+                    crate::audit::log_event(
+                        db,
+                        "task.issue_closed",
+                        acting_user,
+                        Some(task_id),
+                        serde_json::json!({
+                            "repo": &task.repo,
+                            "issue": number,
+                            "state_reason": close_as.state_reason(),
+                        }),
+                        None,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    log_and_send(
+                        db,
+                        task_id,
+                        tx,
+                        &format!("[WARN] Could not close issue #{number}: {e}"),
+                    );
+                    let _ = save_system_message(
+                        db,
+                        task_id,
+                        &format!("Agent: {reason}\n\nClosing issue #{number} failed: {e}"),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+/// Rewrite the task's PR title, and its body when the report has one, keeping Tekton's own
+/// parts of the body.
+async fn update_pr_for_task(
+    db: &PgPool,
+    config: &Config,
+    token: &str,
+    task: &Task,
+    report: &AgentReport,
+) -> Result<(), AppError> {
+    let number = task
+        .pr_number
+        .filter(|&n| n > 0)
+        .ok_or_else(|| AppError::BadRequest("Task has no PR number".into()))?;
+    let mut patch = serde_json::json!({ "title": &report.title });
+    if !report.body.is_empty() {
+        patch["body"] = finish_pr_body(db, config, task, report.body.clone())
+            .await?
+            .into();
+    }
+    github_send(
+        reqwest::Client::new()
+            .patch(format!(
+                "https://api.github.com/repos/{}/pulls/{number}",
+                task.repo
+            ))
+            .json(&patch),
+        token,
+    )
+    .await
+}
+
+/// Comment `reason` on the task's source issue and close it. The issue is always the one the
+/// task came from: `number` comes from the intake record, never from the report.
+async fn close_source_issue(
+    db: &PgPool,
+    config: &Config,
+    task: &Task,
+    number: u64,
+    close_as: CloseAs,
+    reason: &str,
+) -> Result<(), AppError> {
+    let origin = intake_origin(db, &task.id).await?;
+    let (requester, source_url) = match origin {
+        Some(o) => (o.requested_by, o.source_url),
+        None => (None, None),
+    };
+    let comment = format!(
+        "{reason}{}",
+        pr_footer(
+            &config.dashboard_url(),
+            &task.id,
+            requester.as_deref(),
+            source_url.as_deref(),
+        )
+    );
+    let (repo, comment) = (&task.repo, &comment);
+    with_app_token(config, repo, Access::CLOSE_ISSUE, |token| async move {
+        let client = reqwest::Client::new();
+        github_send(
+            client
+                .post(format!(
+                    "https://api.github.com/repos/{repo}/issues/{number}/comments"
+                ))
+                .json(&serde_json::json!({ "body": comment })),
+            &token,
+        )
+        .await?;
+        github_send(
+            client
+                .patch(format!(
+                    "https://api.github.com/repos/{repo}/issues/{number}"
+                ))
+                .json(&serde_json::json!({
+                    "state": "closed",
+                    "state_reason": close_as.state_reason(),
+                })),
+            &token,
+        )
+        .await
+    })
+    .await?;
+
+    // Frees the issue's intake slot; the poller only fetches open issues.
+    sqlx::query(
+        "UPDATE intake_issues SET status = 'done', updated_at = NOW() \
+         WHERE id = (SELECT intake_issue_id FROM tasks WHERE id = $1)",
+    )
+    .bind(&task.id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Send a GitHub REST request with `token`, failing on a non-success status.
+async fn github_send(request: reqwest::RequestBuilder, token: &str) -> Result<(), AppError> {
+    let resp = request
+        .header("Authorization", format!("token {token}"))
+        .header("User-Agent", "tekton-dashboard")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("GitHub API request failed: {e}")))?;
+    if resp.status().is_success() {
+        return Ok(());
+    }
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    Err(AppError::Internal(format!(
+        "GitHub API returned {status}: {text}"
+    )))
 }
 
 pub async fn link_pr(
@@ -4115,6 +4528,102 @@ pub async fn get_task_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(outcome: Outcome) -> AgentReport {
+        AgentReport {
+            outcome,
+            title: "Fix the thing".into(),
+            body: "Body".into(),
+            reason: "Because".into(),
+        }
+    }
+
+    fn state(pushed: bool, has_pr: bool, branch_has_changes: bool) -> TurnState {
+        TurnState {
+            pushed,
+            has_pr,
+            branch_has_changes,
+            has_issue: true,
+        }
+    }
+
+    #[test]
+    fn turn_action_after_a_push() {
+        let changes = report(Outcome::Changes);
+        let close = report(Outcome::CloseIssue(CloseAs::Completed));
+        let none = report(Outcome::NoChanges);
+        let pushed = state(true, false, true);
+        let pushed_with_pr = state(true, true, true);
+
+        assert_eq!(
+            decide_turn_action(pushed, Some(&changes)),
+            TurnAction::OpenPr(Some(changes.clone()))
+        );
+        assert_eq!(
+            decide_turn_action(pushed_with_pr, Some(&changes)),
+            TurnAction::UpdatePr(changes.clone())
+        );
+        // No report, or one that contradicts the push: today's PR, and never a close.
+        for r in [None, Some(&close), Some(&none)] {
+            assert_eq!(
+                decide_turn_action(pushed, r),
+                TurnAction::OpenPr(None),
+                "{r:?}"
+            );
+            assert_eq!(
+                decide_turn_action(pushed_with_pr, r),
+                TurnAction::Nothing,
+                "{r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_action_without_a_push() {
+        let close = report(Outcome::CloseIssue(CloseAs::NotPlanned));
+        let quiet = state(false, false, false);
+        assert_eq!(
+            decide_turn_action(quiet, Some(&close)),
+            TurnAction::CloseIssue {
+                close_as: CloseAs::NotPlanned,
+                reason: "Because".into()
+            }
+        );
+        assert_eq!(
+            decide_turn_action(quiet, Some(&report(Outcome::NoChanges))),
+            TurnAction::Note("Because".into())
+        );
+        assert_eq!(decide_turn_action(quiet, None), TurnAction::Nothing);
+        // A follow-up that pushed nothing: the open PR still describes the branch.
+        assert_eq!(
+            decide_turn_action(state(false, true, true), Some(&report(Outcome::Changes))),
+            TurnAction::UpdatePr(report(Outcome::Changes))
+        );
+        assert_eq!(
+            decide_turn_action(quiet, Some(&report(Outcome::Changes))),
+            TurnAction::Nothing
+        );
+    }
+
+    #[test]
+    fn close_only_when_nothing_contradicts_it() {
+        let close = report(Outcome::CloseIssue(CloseAs::Completed));
+        let blocked = [
+            state(false, true, false), // a PR is open
+            state(false, false, true), // the branch has changes
+            TurnState {
+                has_issue: false, // not a GitHub issue in the task's repo
+                ..state(false, false, false)
+            },
+        ];
+        for s in blocked {
+            assert_eq!(
+                decide_turn_action(s, Some(&close)),
+                TurnAction::Note("Because".into()),
+                "{s:?}"
+            );
+        }
+    }
 
     #[test]
     fn claude_auth_vars_per_provider() {

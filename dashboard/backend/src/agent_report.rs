@@ -4,9 +4,6 @@
 //! Its text is untrusted, since issue content can steer it. Tekton only takes text from it,
 //! caps and escapes that text here, and decides every target (repo, branch, issue) itself.
 
-// Used once the pipeline runs the report (#208, step 4).
-#![allow(dead_code)]
-
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -34,6 +31,38 @@ pub fn schema() -> String {
         }
     })
     .to_string()
+}
+
+/// The question put to the fork of the agent's session. `diff_stat` is `git diff --stat`
+/// of the working tree against the base branch, empty when nothing changed.
+pub fn prompt(diff_stat: &str) -> String {
+    let diff_stat = match diff_stat.trim() {
+        "" => "(no changes)",
+        _ => diff_stat.trim_end(),
+    };
+    format!(
+        "Your work on this task is finished. Report the result. Tekton reads the report to \
+         open or update the pull request, or to close the issue the task came from.\n\
+         \n\
+         - outcome: \"changes\" if the branch has changes that belong in a pull request. \
+         \"no_changes\" if you changed nothing and a person should look: you were blocked, \
+         unsure, or need more information. \"close_issue\" if no change is needed: it is \
+         already fixed, can't be reproduced, is a duplicate, or shouldn't be done.\n\
+         - title: a short pull request title in the imperative mood.\n\
+         - body: the pull request description in Markdown, with no title line. Say what was \
+         asked, what changed and why, and how you checked it: the tests or commands you ran, \
+         and what you could not check. Don't mention people and don't say which issues it \
+         closes; Tekton adds that.\n\
+         - reason: one or two sentences explaining the outcome. With close_issue it is posted \
+         on the issue.\n\
+         - close_as: only with close_issue. \"completed\" if the issue is already fixed, \
+         \"not_planned\" otherwise.\n\
+         \n\
+         Report only what you actually did in this session.\n\
+         \n\
+         Changes on this branch against the base branch (git diff --stat):\n\
+         {diff_stat}\n"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -73,6 +102,8 @@ pub struct AgentReport {
 
 #[derive(Debug, PartialEq)]
 pub enum ReportError {
+    /// The command could not be run or timed out.
+    Exec(String),
     NotJson(String),
     /// The CLI ran but reported an error (`subtype` other than success).
     Cli(String),
@@ -84,6 +115,7 @@ pub enum ReportError {
 impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ReportError::Exec(e) => write!(f, "could not run the report: {e}"),
             ReportError::NotJson(e) => write!(f, "report output is not JSON: {e}"),
             ReportError::Cli(subtype) => write!(f, "report run failed ({subtype})"),
             ReportError::Missing => write!(f, "report has no structured output"),
@@ -97,6 +129,15 @@ impl fmt::Display for ReportError {
 pub struct ReportRun {
     pub usage: Option<TokenUsage>,
     pub report: Result<AgentReport, ReportError>,
+}
+
+impl ReportRun {
+    pub fn failed(e: ReportError) -> Self {
+        ReportRun {
+            usage: None,
+            report: Err(e),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -422,6 +463,13 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(neutralize(input), want, "{input}");
         }
+    }
+
+    #[test]
+    fn prompt_includes_the_diff_stat() {
+        let p = prompt(" app.py | 2 +-\n 1 file changed\n");
+        assert!(p.ends_with("(git diff --stat):\n app.py | 2 +-\n 1 file changed\n"));
+        assert!(prompt("  \n").ends_with("(git diff --stat):\n(no changes)\n"));
     }
 
     #[test]

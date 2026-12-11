@@ -450,6 +450,33 @@ pub async fn agent_exec_capture(name: &str, cmd_line: &str) -> Result<String, Ap
     .await
 }
 
+/// Run `cmd_line` in an agent container and return its output whatever its exit status, for
+/// commands whose stdout says how they failed. The command line is not logged, since it can
+/// carry credentials. Stdin is closed, and the run is killed after `timeout`.
+pub async fn agent_exec_output(
+    name: &str,
+    cmd_line: &str,
+    timeout: Duration,
+) -> Result<std::process::Output, AppError> {
+    let ip = agent_ip(name)?;
+    let run = Command::new("ssh")
+        .args([
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            &format!("agent@{ip}"),
+            cmd_line,
+        ])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| AppError::Internal(format!("timed out after {}s", timeout.as_secs())))?
+        .map_err(|e| AppError::Internal(format!("Failed to run ssh: {e}")))
+}
+
 /// Run a command inside an agent container via SSH.
 pub async fn agent_exec(
     name: &str,
