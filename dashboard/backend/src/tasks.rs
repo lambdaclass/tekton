@@ -3904,19 +3904,30 @@ async fn open_pr_for_task(
         .as_deref()
         .ok_or_else(|| AppError::BadRequest("Task has no branch".into()))?;
 
+    // The App's PRs come from issue text nobody vetted, so the fallback is cleaned like a
+    // report is. A person's Create PR keeps its references.
+    let clean = |text: String| {
+        if by_app {
+            agent_report::clean_untrusted(&text)
+        } else {
+            text
+        }
+    };
     let title = match report {
         Some(r) => r.title.clone(),
-        None => default_pr_title(task),
+        None => clean(default_pr_title(task)),
     };
     let body = match report.filter(|r| !r.body.is_empty()) {
         Some(r) => r.body.clone(),
         // No report: gather context and ask Claude to write the description
-        None => generate_pr_body(db, &config.secrets_encryption_key, token, task, acting_user)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("Failed to generate PR body via Claude: {e}, using fallback");
-                format!("## Task\n\n{}", task.prompt)
-            }),
+        None => clean(
+            generate_pr_body(db, &config.secrets_encryption_key, token, task, acting_user)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("Failed to generate PR body via Claude: {e}, using fallback");
+                    format!("## Task\n\n{}", task.prompt)
+                }),
+        ),
     };
     let body = finish_pr_body(db, config, task, body).await?;
 

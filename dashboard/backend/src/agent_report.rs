@@ -286,6 +286,12 @@ fn redact(s: &str, secrets: &[&str]) -> String {
     s
 }
 
+/// For other untrusted text an App PR carries (the fallback title and body when there is no
+/// report): redact credential-shaped text and make references and mentions inert.
+pub fn clean_untrusted(s: &str) -> String {
+    neutralize(&redact(s, &[]))
+}
+
 /// HTML entities, which could spell out `#` or `@` (`&#35;`, `&commat;`).
 static ENTITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"&(#|[A-Za-z][A-Za-z0-9]*;)").unwrap());
@@ -561,6 +567,17 @@ mod tests {
         .unwrap();
         assert_eq!(r.title, "Leak [redacted]");
         assert!(!r.reason.contains("sk-ant"));
+    }
+
+    #[test]
+    fn cleans_untrusted_fallback_text() {
+        let zw = '\u{200B}';
+        assert_eq!(
+            clean_untrusted(
+                "## Task\n\nFixes #12, cc @team, key sk-ant-abcdefghijklmnopqrstuvwxyz"
+            ),
+            format!("## Task\n\nFixes #{zw}12, cc @{zw}team, key [redacted]")
+        );
     }
 
     #[test]
