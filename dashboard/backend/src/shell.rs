@@ -450,6 +450,33 @@ pub async fn agent_exec_capture(name: &str, cmd_line: &str) -> Result<String, Ap
     .await
 }
 
+/// Run `cmd_line` in an agent container and return its output whatever its exit status, for
+/// commands whose stdout says how they failed. The command line is not logged, since it can
+/// carry credentials. Stdin is closed, and the run is killed after `timeout`.
+pub async fn agent_exec_output(
+    name: &str,
+    cmd_line: &str,
+    timeout: Duration,
+) -> Result<std::process::Output, AppError> {
+    let ip = agent_ip(name)?;
+    let run = Command::new("ssh")
+        .args([
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            &format!("agent@{ip}"),
+            cmd_line,
+        ])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| AppError::Internal(format!("timed out after {}s", timeout.as_secs())))?
+        .map_err(|e| AppError::Internal(format!("Failed to run ssh: {e}")))
+}
+
 /// Run a command inside an agent container via SSH.
 pub async fn agent_exec(
     name: &str,
@@ -666,8 +693,9 @@ fn extract_action(line: &str) -> Option<RawAction> {
     }
 }
 
-/// Extract token usage and cost from a Claude stream-json "result" event.
-fn extract_token_usage(line: &str) -> Option<TokenUsage> {
+/// Extract token usage and cost from a Claude stream-json "result" event. The event comes
+/// from inside the agent's container, so negative or non-finite values count as zero.
+pub fn extract_token_usage(line: &str) -> Option<TokenUsage> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if v.get("type")?.as_str()? != "result" {
         return None;
@@ -675,14 +703,17 @@ fn extract_token_usage(line: &str) -> Option<TokenUsage> {
     let input = v
         .pointer("/usage/input_tokens")
         .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     let output = v
         .pointer("/usage/output_tokens")
         .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     let cost = v
         .get("total_cost_usd")
         .and_then(|v| v.as_f64())
+        .filter(|c| c.is_finite() && *c > 0.0)
         .unwrap_or(0.0);
     if input == 0 && output == 0 && cost == 0.0 {
         return None;
@@ -848,6 +879,19 @@ fn format_tool_use(block: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_usage_ignores_negative_and_bogus_values() {
+        let u = extract_token_usage(
+            r#"{"type":"result","total_cost_usd":-5.0,"usage":{"input_tokens":-3,"output_tokens":7}}"#,
+        )
+        .unwrap();
+        assert_eq!((u.input_tokens, u.output_tokens, u.cost_usd), (0, 7, 0.0));
+        assert!(extract_token_usage(
+            r#"{"type":"result","total_cost_usd":-1.0,"usage":{"input_tokens":-1,"output_tokens":-1}}"#
+        )
+        .is_none());
+    }
 
     fn process_exists(pid: libc::pid_t) -> bool {
         // SAFETY: kill(2) with signal 0 only checks for existence.

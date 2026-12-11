@@ -1,3 +1,4 @@
+mod agent_report;
 mod audit;
 mod auth;
 mod config;

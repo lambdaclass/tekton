@@ -357,6 +357,8 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_type TEXT DEFAULT 'manual'",
         // For intake tasks: who moved the issue to pending on the board, if anyone
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS requested_by TEXT",
+        // Hash of the PR title and body the App last wrote (#208); NULL when it didn't open the PR
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pr_tekton_hash TEXT",
     ] {
         let _ = sqlx::query(col_sql).execute(pool).await;
     }

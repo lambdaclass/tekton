@@ -25,6 +25,8 @@ impl Access {
     pub const PUSH: Access = Access(&[("contents", "write")]);
     /// Open a PR, and read the branch diff for its description.
     pub const OPEN_PR: Access = Access(&[("contents", "read"), ("pull_requests", "write")]);
+    /// Comment on and close an intake task's source issue.
+    pub const CLOSE_ISSUE: Access = Access(&[("issues", "write")]);
 
     fn permissions(self) -> serde_json::Map<String, serde_json::Value> {
         self.0
