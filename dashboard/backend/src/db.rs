@@ -334,6 +334,16 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // OpenAI-compatible providers (settings.rs)
+    for col_sql in &[
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_base_url TEXT",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_context_window INTEGER",
+        "ALTER TABLE global_ai_config ADD COLUMN IF NOT EXISTS ai_base_url TEXT",
+        "ALTER TABLE global_ai_config ADD COLUMN IF NOT EXISTS ai_context_window INTEGER",
+    ] {
+        let _ = sqlx::query(col_sql).execute(pool).await;
+    }
+
     // Create budgets table
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS budgets (
@@ -357,6 +367,8 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_type TEXT DEFAULT 'manual'",
         // For intake tasks: who moved the issue to pending on the board, if anyone
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS requested_by TEXT",
+        // The agent CLI the task runs on (runtime.rs)
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_runtime TEXT NOT NULL DEFAULT 'claude'",
     ] {
         let _ = sqlx::query(col_sql).execute(pool).await;
     }

@@ -1,7 +1,16 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
-import { listTasks, createTask, listRepos, uploadImage, getMe, type ListTasksParams } from '@/lib/api';
+import {
+  listTasks,
+  createTask,
+  listRepos,
+  uploadImage,
+  getMe,
+  AGENT_RUNTIMES,
+  type AgentRuntime,
+  type ListTasksParams,
+} from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -127,6 +136,8 @@ export default function Tasks() {
   const [imageFiles, setImageFiles] = useState<File[]>([]);
   const [imagePreviews, setImagePreviews] = useState<string[]>([]);
   const [customBranch, setCustomBranch] = useState('');
+  // Kept between tasks, to run several on the same agent.
+  const [agentRuntime, setAgentRuntime] = useState<AgentRuntime>('claude');
   const [uploading, setUploading] = useState(false);
   const imageInputRef = useRef<HTMLInputElement>(null);
 
@@ -209,7 +220,7 @@ export default function Tasks() {
   };
 
   const createMutation = useMutation({
-    mutationFn: async (data: { prompt: string; repo: string; base_branch?: string; image_urls?: string[]; custom_branch_name?: string }) => {
+    mutationFn: async (data: Parameters<typeof createTask>[0]) => {
       return createTask(data);
     },
     onSuccess: () => {
@@ -246,6 +257,7 @@ export default function Tasks() {
       base_branch: baseBranch || undefined,
       image_urls,
       custom_branch_name: customBranch || undefined,
+      agent_runtime: agentRuntime,
     });
   };
 
@@ -374,6 +386,26 @@ export default function Tasks() {
                     placeholder="Auto-generated from task name if left blank"
                   />
                 </div>
+                <div className="space-y-2">
+                  <Label htmlFor="agent-runtime">Agent</Label>
+                  <select
+                    id="agent-runtime"
+                    value={agentRuntime}
+                    onChange={(e) => setAgentRuntime(e.target.value as AgentRuntime)}
+                    className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm"
+                  >
+                    {AGENT_RUNTIMES.map((r) => (
+                      <option key={r.value} value={r.value}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                  {agentRuntime !== 'claude' && (
+                    <p className="text-xs text-muted-foreground">
+                      Runs on the OpenAI-compatible provider set in Settings → AI Provider.
+                    </p>
+                  )}
+                </div>
               </div>
               <Button type="submit" disabled={createMutation.isPending || uploading}>
                 {uploading ? 'Uploading images...' : createMutation.isPending ? 'Creating...' : 'Submit Task'}
@@ -478,6 +510,9 @@ export default function Tasks() {
                     <div className="flex items-center gap-4 text-xs text-muted-foreground min-w-0">
                       <span className="shrink-0">{t.repo}</span>
                       <span className="shrink-0">{t.base_branch}</span>
+                      {t.agent_runtime && t.agent_runtime !== 'claude' && (
+                        <span className="shrink-0">{t.agent_runtime}</span>
+                      )}
                       {t.pr_url && (
                         <a
                           href={t.pr_url}

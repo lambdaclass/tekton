@@ -96,6 +96,8 @@ pub struct Task {
     pub compute_seconds: Option<i32>,
     pub intake_issue_id: Option<i64>,
     pub source_type: Option<String>,
+    /// The agent CLI: `claude`, `maki` or `omp` (runtime.rs)
+    pub agent_runtime: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +108,8 @@ pub struct CreateTaskRequest {
     pub parent_task_id: Option<String>,
     pub image_urls: Option<Vec<String>>,
     pub custom_branch_name: Option<String>,
+    /// `claude` (the default), `maki` or `omp`
+    pub agent_runtime: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

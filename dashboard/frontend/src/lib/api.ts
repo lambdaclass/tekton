@@ -34,6 +34,7 @@ export interface Task {
   name: string | null;
   pr_url: string | null;
   pr_number: number | null;
+  agent_runtime?: AgentRuntime;
 }
 
 export interface TaskMessage {
@@ -155,7 +156,13 @@ export const listTasks = (params?: ListTasksParams) => {
   return apiFetch<PaginatedTasks>(`/api/tasks${qs ? `?${qs}` : ''}`);
 };
 export const getTask = (id: string) => apiFetch<Task>(`/api/tasks/${id}`);
-export const createTask = (data: { prompt: string; repo: string; base_branch?: string; image_urls?: string[]; custom_branch_name?: string }) =>
+export type AgentRuntime = 'claude' | 'maki' | 'omp';
+export const AGENT_RUNTIMES: { value: AgentRuntime; label: string }[] = [
+  { value: 'claude', label: 'Claude Code' },
+  { value: 'maki', label: 'maki' },
+  { value: 'omp', label: 'omp' },
+];
+export const createTask = (data: { prompt: string; repo: string; base_branch?: string; image_urls?: string[]; custom_branch_name?: string; agent_runtime?: AgentRuntime }) =>
   apiFetch<Task>('/api/tasks', {
     method: 'POST',
     body: JSON.stringify(data),
@@ -460,10 +467,25 @@ export const getAuditLog = (params?: AuditLogParams) => {
 };
 
 // AI Settings
-export const getAiSettings = () =>
-  apiFetch<{ provider: string | null; has_api_key: boolean; model: string | null; has_global_fallback?: boolean }>('/api/settings/ai');
-export const setAiSettings = (data: { provider: string; api_key?: string; model?: string }) =>
-  apiFetch<{ provider: string | null; has_api_key: boolean; model: string | null }>('/api/settings/ai', {
+export interface AiSettings {
+  provider: string | null;
+  has_api_key: boolean;
+  model: string | null;
+  /** OpenAI-compatible providers only */
+  base_url?: string | null;
+  context_window?: number | null;
+  has_global_fallback?: boolean;
+}
+export interface SetAiSettings {
+  provider: string;
+  api_key?: string;
+  model?: string;
+  base_url?: string;
+  context_window?: number;
+}
+export const getAiSettings = () => apiFetch<AiSettings>('/api/settings/ai');
+export const setAiSettings = (data: SetAiSettings) =>
+  apiFetch<AiSettings>('/api/settings/ai', {
     method: 'PUT',
     body: JSON.stringify(data),
   });
@@ -471,10 +493,9 @@ export const deleteAiSettings = () =>
   apiFetch<{ deleted: boolean }>('/api/settings/ai', { method: 'DELETE' });
 
 // Admin: Global AI Settings
-export const getGlobalAiSettings = () =>
-  apiFetch<{ provider: string | null; has_api_key: boolean; model: string | null }>('/api/admin/settings/ai');
-export const setGlobalAiSettings = (data: { provider: string; api_key?: string; model?: string }) =>
-  apiFetch<{ provider: string | null; has_api_key: boolean; model: string | null }>('/api/admin/settings/ai', {
+export const getGlobalAiSettings = () => apiFetch<AiSettings>('/api/admin/settings/ai');
+export const setGlobalAiSettings = (data: SetAiSettings) =>
+  apiFetch<AiSettings>('/api/admin/settings/ai', {
     method: 'PUT',
     body: JSON.stringify(data),
   });

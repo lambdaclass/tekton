@@ -34,6 +34,14 @@ pub struct ClaudeStreamResult {
     pub usage: TokenUsage,
 }
 
+/// The event format an agent CLI writes to stdout.
+pub enum StreamFormat {
+    /// Claude Code's `stream-json`, which maki writes too.
+    Claude,
+    /// omp's `--mode json`, translated to `stream-json` by `runtime::OmpAdapter`.
+    Omp,
+}
+
 /// Run a command and return its stdout.
 async fn run_cmd(cmd: &str, args: &[&str]) -> Result<String, AppError> {
     run_cmd_with_env(cmd, args, &[]).await
@@ -477,6 +485,7 @@ pub async fn agent_exec(
 pub async fn agent_exec_claude_streaming(
     name: &str,
     cmd_line: &str,
+    format: StreamFormat,
     tx: broadcast::Sender<String>,
 ) -> Result<ClaudeStreamResult, AppError> {
     let ip = agent_ip(name)?;
@@ -514,28 +523,48 @@ pub async fn agent_exec_claude_streaming(
     let stdout_handle = tokio::spawn(async move {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            // Capture Claude's text responses
-            if let Some(text) = extract_claude_text(&line) {
-                let mut buf = claude_text_clone.lock().await;
-                if !buf.is_empty() {
-                    buf.push('\n');
+        let mut omp = match format {
+            StreamFormat::Omp => Some(crate::runtime::OmpAdapter::default()),
+            StreamFormat::Claude => None,
+        };
+        loop {
+            let raw = match lines.next_line().await {
+                Ok(Some(line)) => Some(line),
+                _ => None,
+            };
+            let events = match (&mut omp, raw) {
+                (None, Some(line)) => vec![line],
+                (Some(adapter), Some(line)) => adapter.feed(&line),
+                // The stream closed: an omp run that never sent agent_end still reports usage.
+                (Some(adapter), None) => match adapter.result() {
+                    Some(result) => vec![result],
+                    None => break,
+                },
+                (None, None) => break,
+            };
+            for line in events {
+                // Capture Claude's text responses
+                if let Some(text) = extract_claude_text(&line) {
+                    let mut buf = claude_text_clone.lock().await;
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&text);
                 }
-                buf.push_str(&text);
-            }
-            // Extract structured actions
-            if let Some(action) = extract_action(&line) {
-                actions_clone.lock().await.push(action);
-            }
-            // Extract token usage and cost from result events
-            if let Some(u) = extract_token_usage(&line) {
-                let mut usage = usage_clone.lock().await;
-                usage.input_tokens += u.input_tokens;
-                usage.output_tokens += u.output_tokens;
-                usage.cost_usd += u.cost_usd;
-            }
-            if let Some(formatted) = format_claude_event(&line) {
-                let _ = tx.send(formatted);
+                // Extract structured actions
+                if let Some(action) = extract_action(&line) {
+                    actions_clone.lock().await.push(action);
+                }
+                // Extract token usage and cost from result events
+                if let Some(u) = extract_token_usage(&line) {
+                    let mut usage = usage_clone.lock().await;
+                    usage.input_tokens += u.input_tokens;
+                    usage.output_tokens += u.output_tokens;
+                    usage.cost_usd += u.cost_usd;
+                }
+                if let Some(formatted) = format_claude_event(&line) {
+                    let _ = tx.send(formatted);
+                }
             }
         }
     });

@@ -16,6 +16,7 @@ use crate::models::{
     TaskAction, TaskLog, TaskMessage, UpdateTaskNameRequest,
 };
 use crate::policies;
+use crate::runtime::{self, AgentRuntime};
 use crate::secrets;
 use crate::settings;
 use crate::shell;
@@ -355,7 +356,7 @@ pub async fn list_tasks(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks {where_clause} ORDER BY created_at DESC LIMIT ${bind_idx} OFFSET ${next_idx}",
         bind_idx = bind_idx,
         next_idx = bind_idx + 1,
@@ -395,7 +396,7 @@ pub async fn get_task(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -432,7 +433,7 @@ pub async fn get_subtasks(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE parent_task_id = $1 ORDER BY created_at ASC"
     )
     .bind(&id)
@@ -509,7 +510,7 @@ pub(crate) async fn spawn_task_internal(
          TO_CHAR(updated_at, 'YYYY-MM-DD HH24:MI:SS') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -614,6 +615,29 @@ pub async fn create_task(
         }
     }
 
+    let runtime = match req.agent_runtime.as_deref() {
+        None | Some("") => AgentRuntime::Claude,
+        Some(name) => AgentRuntime::parse(name)
+            .ok_or_else(|| AppError::BadRequest(format!("Unknown agent '{name}'")))?,
+    };
+    // Refuse a runtime the creator's AI provider can't serve before the task exists. A
+    // missing config is left to the pipeline, which explains it.
+    let ai = match settings::get_user_ai_config(
+        &state.db,
+        &state.config.secrets_encryption_key,
+        &user.0.sub,
+    )
+    .await?
+    {
+        Some(cfg) => Some(cfg),
+        None => {
+            settings::get_global_ai_config(&state.db, &state.config.secrets_encryption_key).await?
+        }
+    };
+    if let Some(ai) = &ai {
+        runtime::check_config(runtime, ai)?;
+    }
+
     let id = Uuid::new_v4().to_string();
     let short_id = &id[..6];
     let base_branch = req.base_branch.as_deref().unwrap_or("main");
@@ -629,8 +653,8 @@ pub async fn create_task(
         .map(|v| serde_json::to_string(v).unwrap());
 
     sqlx::query(
-        "INSERT INTO tasks (id, prompt, repo, base_branch, status, parent_task_id, created_by, image_url) \
-         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7)",
+        "INSERT INTO tasks (id, prompt, repo, base_branch, status, parent_task_id, created_by, image_url, agent_runtime) \
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)",
     )
     .bind(&id)
     .bind(&req.prompt)
@@ -639,6 +663,7 @@ pub async fn create_task(
     .bind(&req.parent_task_id)
     .bind(&created_by)
     .bind(&image_url_json)
+    .bind(runtime.as_str())
     .execute(&state.db)
     .await?;
 
@@ -651,7 +676,7 @@ pub async fn create_task(
         "task.created",
         &created_by,
         Some(&id),
-        serde_json::json!({ "repo": &req.repo, "created_by": &created_by }),
+        serde_json::json!({ "repo": &req.repo, "created_by": &created_by, "agent_runtime": runtime.as_str() }),
         None,
     )
     .await;
@@ -663,7 +688,7 @@ pub async fn create_task(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -760,6 +785,11 @@ async fn run_task_pipeline(
         base_branch,
         ..
     } = ctx;
+    let runtime = task_runtime(db, task_id).await?;
+    runtime::check_config(
+        runtime,
+        &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by).await?,
+    )?;
     // Generate a short name for the task using Claude
     let task_name = match generate_task_name(
         db,
@@ -982,8 +1012,14 @@ async fn run_task_pipeline(
             );
         }
     }
-    log_and_send(db, task_id, &tx, "[STEP] Running Claude...");
+    log_and_send(
+        db,
+        task_id,
+        &tx,
+        &format!("[STEP] Running {}...", runtime.label()),
+    );
     let result = match run_claude_streaming(
+        runtime,
         &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by).await?,
         &agent_name,
         &effective_prompt,
@@ -1133,6 +1169,16 @@ async fn task_ai_config(
         })
 }
 
+/// The agent CLI a task runs on.
+async fn task_runtime(db: &PgPool, task_id: &str) -> Result<AgentRuntime, AppError> {
+    let name: String = sqlx::query_scalar("SELECT agent_runtime FROM tasks WHERE id = $1")
+        .bind(task_id)
+        .fetch_one(db)
+        .await?;
+    AgentRuntime::parse(&name)
+        .ok_or_else(|| AppError::Internal(format!("Task has an unknown agent '{name}'")))
+}
+
 /// The `KEY=value` assignments that give the Claude CLI `cfg`'s credentials. The model
 /// goes in ANTHROPIC_MODEL rather than --model, which the CLI checks against Anthropic-only
 /// names.
@@ -1185,6 +1231,16 @@ async fn generate_task_name(
         "Generate a very short name (3-5 words, no quotes, no punctuation) that summarizes this coding task. \
          Reply with ONLY the name, nothing else.\n\nTask: {}", prompt
     );
+    if cfg.provider == settings::OPENAI_COMPATIBLE {
+        let name = runtime::complete_once(&cfg, &naming_prompt).await?;
+        return Ok(name
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(60)
+            .collect());
+    }
 
     let mut env_args = claude_auth_vars(&cfg);
     env_args.push("HOME=/tmp".to_string());
@@ -1290,40 +1346,63 @@ fn build_disallowed_tools_flag(policy: Option<&crate::models::RepoPolicy>) -> St
 }
 
 async fn run_claude_streaming(
+    runtime: AgentRuntime,
     ai: &settings::UserAiConfig,
     agent_name: &str,
     prompt: &str,
     tx: broadcast::Sender<String>,
     policy: Option<&crate::models::RepoPolicy>,
 ) -> Result<shell::ClaudeStreamResult, AppError> {
-    let auth_env = claude_auth_env(ai);
-    let disallowed_flag = build_disallowed_tools_flag(policy);
-    let escaped_prompt = prompt.replace('\'', "'\\''");
-    let claude_cmd = format!(
-        "source /home/agent/.env.sh 2>/dev/null ; {auth_env} && cd /home/agent/repo && claude --dangerously-skip-permissions --output-format stream-json --verbose {disallowed_flag} --append-system-prompt {} -p '{escaped_prompt}'",
-        shq(AGENT_SYSTEM_PROMPT)
-    );
-    shell::agent_exec_claude_streaming(agent_name, &claude_cmd, tx).await
+    run_agent(runtime, ai, agent_name, prompt, false, tx, policy).await
 }
 
-/// Run Claude with --continue to maintain conversation context for follow-ups.
+/// Run the agent with its continue flag to maintain conversation context for follow-ups.
 async fn run_claude_continue(
+    runtime: AgentRuntime,
     ai: &settings::UserAiConfig,
     agent_name: &str,
     prompt: &str,
     tx: broadcast::Sender<String>,
     policy: Option<&crate::models::RepoPolicy>,
 ) -> Result<shell::ClaudeStreamResult, AppError> {
-    let auth_env = claude_auth_env(ai);
-    let disallowed_flag = build_disallowed_tools_flag(policy);
-    let escaped_prompt = prompt.replace('\'', "'\\''");
-    let claude_cmd = format!(
-        "source /home/agent/.env.sh 2>/dev/null ; {auth_env} && cd /home/agent/repo && \
-         claude --dangerously-skip-permissions --output-format stream-json --verbose \
-         {disallowed_flag} --append-system-prompt {} --continue -p '{escaped_prompt}'",
-        shq(AGENT_SYSTEM_PROMPT)
+    run_agent(runtime, ai, agent_name, prompt, true, tx, policy).await
+}
+
+async fn run_agent(
+    runtime: AgentRuntime,
+    ai: &settings::UserAiConfig,
+    agent_name: &str,
+    prompt: &str,
+    resume: bool,
+    tx: broadcast::Sender<String>,
+    policy: Option<&crate::models::RepoPolicy>,
+) -> Result<shell::ClaudeStreamResult, AppError> {
+    runtime::check_config(runtime, ai)?;
+    // A deny list names Claude Code's tools, and only Claude Code can enforce it.
+    if runtime != AgentRuntime::Claude && policy.is_some_and(|p| !get_denied_tools(p).is_empty()) {
+        return Err(AppError::BadRequest(format!(
+            "This repo's policy denies tools, which only Claude Code can enforce; {} can't run here.",
+            runtime.label()
+        )));
+    }
+    // Written on every run, so a follow-up in a recreated container finds it too.
+    if let Some(cmd) = runtime::write_config_command(runtime, ai) {
+        shell::agent_exec(agent_name, &cmd, tx.clone()).await?;
+    }
+    let cmd = runtime::agent_command(
+        runtime,
+        ai,
+        &claude_auth_env(ai),
+        &build_disallowed_tools_flag(policy),
+        AGENT_SYSTEM_PROMPT,
+        prompt,
+        resume,
     );
-    shell::agent_exec_claude_streaming(agent_name, &claude_cmd, tx).await
+    let format = match runtime {
+        AgentRuntime::Omp => shell::StreamFormat::Omp,
+        AgentRuntime::Claude | AgentRuntime::Maki => shell::StreamFormat::Claude,
+    };
+    shell::agent_exec_claude_streaming(agent_name, &cmd, format, tx).await
 }
 
 /// Save Claude's text response as a chat message so it appears in the UI.
@@ -1724,7 +1803,9 @@ async fn follow_up_loop(
         update_task_status(db, task_id, "running_claude", None).await?;
         let _ = tx.send("[FOLLOWUP] Running Claude with follow-up...".to_string());
 
+        let runtime = task_runtime(db, task_id).await?;
         let result = match run_claude_continue(
+            runtime,
             &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by).await?,
             agent_name,
             &combined_prompt,
@@ -1750,6 +1831,7 @@ async fn follow_up_loop(
                     &combined_prompt,
                 );
                 run_claude_streaming(
+                    runtime,
                     &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by)
                         .await?,
                     agent_name,
@@ -2850,7 +2932,7 @@ pub async fn reopen_task(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -2948,7 +3030,7 @@ pub async fn reopen_task(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -2978,7 +3060,7 @@ pub async fn get_task_diff(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1",
     )
     .bind(&id)
@@ -3030,7 +3112,7 @@ pub async fn update_task_name(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -3062,7 +3144,7 @@ pub async fn update_task_name(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -3343,7 +3425,7 @@ pub async fn recover_interrupted_tasks(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE status NOT IN ('completed', 'failed')",
     )
     .fetch_all(&db)
@@ -3664,6 +3746,9 @@ async fn generate_pr_body(
 
     // 4. Call Claude to generate the description
     let cfg = task_ai_config(db, encryption_key, &task.id, created_by).await?;
+    if cfg.provider == settings::OPENAI_COMPATIBLE {
+        return runtime::complete_once(&cfg, &context).await;
+    }
 
     let mut env_args = claude_auth_vars(&cfg);
     env_args.push("HOME=/tmp".to_string());
@@ -3740,7 +3825,7 @@ async fn fetch_task(db: &PgPool, id: &str) -> Result<Option<Task>, AppError> {
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(id)
@@ -4078,7 +4163,7 @@ pub async fn link_pr(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type \
+         intake_issue_id, source_type, agent_runtime \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -4122,6 +4207,8 @@ mod tests {
             provider: provider.into(),
             api_key: "secret".into(),
             model: model.map(Into::into),
+            base_url: None,
+            context_window: None,
         };
         assert_eq!(
             claude_auth_vars(&cfg("openrouter", None)),
@@ -4153,6 +4240,8 @@ mod tests {
             provider: "openrouter".into(),
             api_key: "k'; touch /tmp/pwn #".into(),
             model: Some("m'x".into()),
+            base_url: None,
+            context_window: None,
         };
         assert_eq!(
             claude_auth_env(&quoted),

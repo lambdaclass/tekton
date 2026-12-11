@@ -13,6 +13,93 @@ pub struct UserAiConfig {
     pub provider: String,
     pub api_key: String,
     pub model: Option<String>,
+    /// For [`OPENAI_COMPATIBLE`] only: the endpoint, e.g. `https://llm.example.com/v1`.
+    pub base_url: Option<String>,
+    /// For [`OPENAI_COMPATIBLE`] only: the model's context window in tokens.
+    pub context_window: Option<i32>,
+}
+
+/// A provider that speaks the OpenAI chat completions API at a base URL of the user's
+/// choosing. Only the maki and omp runtimes can use it.
+pub const OPENAI_COMPATIBLE: &str = "openai-compatible";
+
+/// The provider fields a settings request may set, checked.
+pub struct ProviderFields<'a> {
+    pub provider: &'a str,
+    pub model: Option<&'a str>,
+    pub base_url: Option<&'a str>,
+    pub context_window: Option<i32>,
+}
+
+/// Checks a settings request. `providers` lists the providers this endpoint accepts. The
+/// base URL and context window are kept only for an OpenAI-compatible provider. They and the
+/// model end up in config files and command lines in the agent container, so they're held to
+/// a strict character set.
+pub fn check_provider_fields<'a>(
+    req: &'a SetAiSettingsRequest,
+    providers: &[&str],
+) -> Result<ProviderFields<'a>, AppError> {
+    if !providers.contains(&req.provider.as_str()) {
+        return Err(AppError::BadRequest(format!(
+            "Invalid provider '{}'. Use one of: {}",
+            req.provider,
+            providers.join(", ")
+        )));
+    }
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    if req.provider != OPENAI_COMPATIBLE {
+        return Ok(ProviderFields {
+            provider: &req.provider,
+            model,
+            base_url: None,
+            context_window: None,
+        });
+    }
+    let base_url = req
+        .base_url
+        .as_deref()
+        .map(|u| u.trim().trim_end_matches('/'))
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest("An OpenAI-compatible provider needs a base URL".into())
+        })?;
+    let url_ok = (base_url.starts_with("https://") || base_url.starts_with("http://"))
+        && base_url.len() <= 300
+        && base_url
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&()*+,;=%".contains(c));
+    if !url_ok {
+        return Err(AppError::BadRequest(format!(
+            "Invalid base URL '{base_url}'"
+        )));
+    }
+    let model = model.ok_or_else(|| {
+        AppError::BadRequest("An OpenAI-compatible provider needs a model id".into())
+    })?;
+    let model_ok = model.len() <= 200
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._:/@".contains(c));
+    if !model_ok {
+        return Err(AppError::BadRequest(format!("Invalid model id '{model}'")));
+    }
+    if let Some(cw) = req.context_window {
+        if !(4_096..=4_000_000).contains(&cw) {
+            return Err(AppError::BadRequest(
+                "Context window must be between 4096 and 4000000 tokens".into(),
+            ));
+        }
+    }
+    Ok(ProviderFields {
+        provider: &req.provider,
+        model: Some(model),
+        base_url: Some(base_url),
+        context_window: req.context_window,
+    })
 }
 
 // ── CRUD helpers ──
@@ -22,20 +109,32 @@ pub async fn get_user_ai_config(
     encryption_key: &str,
     login: &str,
 ) -> Result<Option<UserAiConfig>, AppError> {
-    let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
-        "SELECT ai_provider, ai_api_key_encrypted, ai_model FROM users WHERE github_login = $1",
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i32>,
+        ),
+    >(
+        "SELECT ai_provider, ai_api_key_encrypted, ai_model, ai_base_url, ai_context_window \
+         FROM users WHERE github_login = $1",
     )
     .bind(login)
     .fetch_optional(pool)
     .await?;
 
     match row {
-        Some((Some(provider), Some(encrypted_key), model)) => {
+        Some((Some(provider), Some(encrypted_key), model, base_url, context_window)) => {
             let api_key = decrypt_secret(encryption_key, &encrypted_key)?;
             Ok(Some(UserAiConfig {
                 provider,
                 api_key,
                 model,
+                base_url,
+                context_window,
             }))
         }
         _ => Ok(None),
@@ -46,17 +145,19 @@ pub async fn set_user_ai_config(
     pool: &PgPool,
     encryption_key: &str,
     login: &str,
-    provider: &str,
+    fields: &ProviderFields<'_>,
     api_key: &str,
-    model: Option<&str>,
 ) -> Result<(), AppError> {
     let encrypted = encrypt_secret(encryption_key, api_key)?;
     sqlx::query(
-        "UPDATE users SET ai_provider = $1, ai_api_key_encrypted = $2, ai_model = $3 WHERE github_login = $4",
+        "UPDATE users SET ai_provider = $1, ai_api_key_encrypted = $2, ai_model = $3, \
+         ai_base_url = $4, ai_context_window = $5 WHERE github_login = $6",
     )
-    .bind(provider)
+    .bind(fields.provider)
     .bind(&encrypted)
-    .bind(model)
+    .bind(fields.model)
+    .bind(fields.base_url)
+    .bind(fields.context_window)
     .bind(login)
     .execute(pool)
     .await?;
@@ -65,7 +166,8 @@ pub async fn set_user_ai_config(
 
 pub async fn clear_user_ai_config(pool: &PgPool, login: &str) -> Result<(), AppError> {
     sqlx::query(
-        "UPDATE users SET ai_provider = NULL, ai_api_key_encrypted = NULL, ai_model = NULL WHERE github_login = $1",
+        "UPDATE users SET ai_provider = NULL, ai_api_key_encrypted = NULL, ai_model = NULL, \
+         ai_base_url = NULL, ai_context_window = NULL WHERE github_login = $1",
     )
     .bind(login)
     .execute(pool)
@@ -79,19 +181,22 @@ pub async fn get_global_ai_config(
     pool: &PgPool,
     encryption_key: &str,
 ) -> Result<Option<UserAiConfig>, AppError> {
-    let row = sqlx::query_as::<_, (String, String, Option<String>)>(
-        "SELECT ai_provider, ai_api_key_encrypted, ai_model FROM global_ai_config WHERE id = 1",
+    let row = sqlx::query_as::<_, (String, String, Option<String>, Option<String>, Option<i32>)>(
+        "SELECT ai_provider, ai_api_key_encrypted, ai_model, ai_base_url, ai_context_window \
+         FROM global_ai_config WHERE id = 1",
     )
     .fetch_optional(pool)
     .await?;
 
     match row {
-        Some((provider, encrypted_key, model)) => {
+        Some((provider, encrypted_key, model, base_url, context_window)) => {
             let api_key = decrypt_secret(encryption_key, &encrypted_key)?;
             Ok(Some(UserAiConfig {
                 provider,
                 api_key,
                 model,
+                base_url,
+                context_window,
             }))
         }
         None => Ok(None),
@@ -101,20 +206,21 @@ pub async fn get_global_ai_config(
 pub async fn set_global_ai_config(
     pool: &PgPool,
     encryption_key: &str,
-    provider: &str,
+    fields: &ProviderFields<'_>,
     api_key: &str,
-    model: Option<&str>,
     updated_by: &str,
 ) -> Result<(), AppError> {
     let encrypted = encrypt_secret(encryption_key, api_key)?;
     sqlx::query(
-        "INSERT INTO global_ai_config (id, ai_provider, ai_api_key_encrypted, ai_model, updated_by, updated_at)
-         VALUES (1, $1, $2, $3, $4, NOW())
-         ON CONFLICT (id) DO UPDATE SET ai_provider = $1, ai_api_key_encrypted = $2, ai_model = $3, updated_by = $4, updated_at = NOW()",
+        "INSERT INTO global_ai_config (id, ai_provider, ai_api_key_encrypted, ai_model, ai_base_url, ai_context_window, updated_by, updated_at)
+         VALUES (1, $1, $2, $3, $4, $5, $6, NOW())
+         ON CONFLICT (id) DO UPDATE SET ai_provider = $1, ai_api_key_encrypted = $2, ai_model = $3, ai_base_url = $4, ai_context_window = $5, updated_by = $6, updated_at = NOW()",
     )
-    .bind(provider)
+    .bind(fields.provider)
     .bind(&encrypted)
-    .bind(model)
+    .bind(fields.model)
+    .bind(fields.base_url)
+    .bind(fields.context_window)
     .bind(updated_by)
     .execute(pool)
     .await?;
@@ -130,11 +236,13 @@ pub async fn clear_global_ai_config(pool: &PgPool) -> Result<(), AppError> {
 
 // ── HTTP handlers ──
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct AiSettingsResponse {
     pub provider: Option<String>,
     pub has_api_key: bool,
     pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub context_window: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_global_fallback: Option<bool>,
 }
@@ -144,6 +252,32 @@ pub struct SetAiSettingsRequest {
     pub provider: String,
     pub api_key: Option<String>,
     pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub context_window: Option<i32>,
+}
+
+impl AiSettingsResponse {
+    fn configured(cfg: UserAiConfig) -> Self {
+        AiSettingsResponse {
+            provider: Some(cfg.provider),
+            has_api_key: true,
+            model: cfg.model,
+            base_url: cfg.base_url,
+            context_window: cfg.context_window,
+            has_global_fallback: None,
+        }
+    }
+
+    fn saved(fields: &ProviderFields<'_>) -> Self {
+        AiSettingsResponse {
+            provider: Some(fields.provider.to_string()),
+            has_api_key: true,
+            model: fields.model.map(String::from),
+            base_url: fields.base_url.map(String::from),
+            context_window: fields.context_window,
+            has_global_fallback: None,
+        }
+    }
 }
 
 /// GET /api/settings/ai
@@ -152,31 +286,19 @@ pub async fn get_ai_settings(
     State(state): State<crate::AppState>,
 ) -> Result<Json<AiSettingsResponse>, AppError> {
     if state.config.secrets_encryption_key.is_empty() {
-        return Ok(Json(AiSettingsResponse {
-            provider: None,
-            has_api_key: false,
-            model: None,
-            has_global_fallback: None,
-        }));
+        return Ok(Json(AiSettingsResponse::default()));
     }
 
     match get_user_ai_config(&state.db, &state.config.secrets_encryption_key, &user.0.sub).await? {
-        Some(cfg) => Ok(Json(AiSettingsResponse {
-            provider: Some(cfg.provider),
-            has_api_key: true,
-            model: cfg.model,
-            has_global_fallback: None,
-        })),
+        Some(cfg) => Ok(Json(AiSettingsResponse::configured(cfg))),
         None => {
             // Check if a global fallback key exists
             let has_global = get_global_ai_config(&state.db, &state.config.secrets_encryption_key)
                 .await?
                 .is_some();
             Ok(Json(AiSettingsResponse {
-                provider: None,
-                has_api_key: false,
-                model: None,
                 has_global_fallback: Some(has_global),
+                ..Default::default()
             }))
         }
     }
@@ -194,31 +316,29 @@ pub async fn put_ai_settings(
         ));
     }
 
-    if req.provider != "anthropic" && req.provider != "openrouter" {
-        return Err(AppError::BadRequest(format!(
-            "Invalid provider '{}'. Use 'anthropic' or 'openrouter'",
-            req.provider
-        )));
-    }
-
+    let fields = check_provider_fields(&req, &["anthropic", "openrouter", OPENAI_COMPATIBLE])?;
     let api_key = req.api_key.as_deref().unwrap_or("").trim().to_string();
 
     if api_key.is_empty() {
-        // No new key supplied — only update provider and model, keep existing key.
-        sqlx::query("UPDATE users SET ai_provider = $1, ai_model = $2 WHERE github_login = $3")
-            .bind(&req.provider)
-            .bind(req.model.as_deref())
-            .bind(&user.0.sub)
-            .execute(&state.db)
-            .await?;
+        // No new key supplied — only update the provider fields, keep existing key.
+        sqlx::query(
+            "UPDATE users SET ai_provider = $1, ai_model = $2, ai_base_url = $3, \
+             ai_context_window = $4 WHERE github_login = $5",
+        )
+        .bind(fields.provider)
+        .bind(fields.model)
+        .bind(fields.base_url)
+        .bind(fields.context_window)
+        .bind(&user.0.sub)
+        .execute(&state.db)
+        .await?;
     } else {
         set_user_ai_config(
             &state.db,
             &state.config.secrets_encryption_key,
             &user.0.sub,
-            &req.provider,
+            &fields,
             &api_key,
-            req.model.as_deref(),
         )
         .await?;
     }
@@ -229,17 +349,12 @@ pub async fn put_ai_settings(
         "admin.ai_settings_update",
         &user.0.sub,
         None,
-        serde_json::json!({ "provider": &req.provider }),
+        serde_json::json!({ "provider": fields.provider }),
         None,
     )
     .await;
 
-    Ok(Json(AiSettingsResponse {
-        provider: Some(req.provider),
-        has_api_key: true,
-        model: req.model,
-        has_global_fallback: None,
-    }))
+    Ok(Json(AiSettingsResponse::saved(&fields)))
 }
 
 /// DELETE /api/settings/ai
@@ -271,27 +386,12 @@ pub async fn get_global_ai_settings(
     State(state): State<crate::AppState>,
 ) -> Result<Json<AiSettingsResponse>, AppError> {
     if state.config.secrets_encryption_key.is_empty() {
-        return Ok(Json(AiSettingsResponse {
-            provider: None,
-            has_api_key: false,
-            model: None,
-            has_global_fallback: None,
-        }));
+        return Ok(Json(AiSettingsResponse::default()));
     }
 
     match get_global_ai_config(&state.db, &state.config.secrets_encryption_key).await? {
-        Some(cfg) => Ok(Json(AiSettingsResponse {
-            provider: Some(cfg.provider),
-            has_api_key: true,
-            model: cfg.model,
-            has_global_fallback: None,
-        })),
-        None => Ok(Json(AiSettingsResponse {
-            provider: None,
-            has_api_key: false,
-            model: None,
-            has_global_fallback: None,
-        })),
+        Some(cfg) => Ok(Json(AiSettingsResponse::configured(cfg))),
+        None => Ok(Json(AiSettingsResponse::default())),
     }
 }
 
@@ -307,25 +407,27 @@ pub async fn put_global_ai_settings(
         ));
     }
 
-    if req.provider != "anthropic"
-        && req.provider != "anthropic-oauth"
-        && req.provider != "openrouter"
-    {
-        return Err(AppError::BadRequest(format!(
-            "Invalid provider '{}'. Use 'anthropic', 'anthropic-oauth', or 'openrouter'",
-            req.provider
-        )));
-    }
-
+    let fields = check_provider_fields(
+        &req,
+        &[
+            "anthropic",
+            "anthropic-oauth",
+            "openrouter",
+            OPENAI_COMPATIBLE,
+        ],
+    )?;
     let api_key = req.api_key.as_deref().unwrap_or("").trim().to_string();
 
     if api_key.is_empty() {
-        // No new key supplied — only update provider and model, keep existing key.
+        // No new key supplied — only update the provider fields, keep existing key.
         sqlx::query(
-            "UPDATE global_ai_config SET ai_provider = $1, ai_model = $2, updated_by = $3, updated_at = NOW() WHERE id = 1",
+            "UPDATE global_ai_config SET ai_provider = $1, ai_model = $2, ai_base_url = $3, \
+             ai_context_window = $4, updated_by = $5, updated_at = NOW() WHERE id = 1",
         )
-        .bind(&req.provider)
-        .bind(req.model.as_deref())
+        .bind(fields.provider)
+        .bind(fields.model)
+        .bind(fields.base_url)
+        .bind(fields.context_window)
         .bind(&admin.0.sub)
         .execute(&state.db)
         .await?;
@@ -333,9 +435,8 @@ pub async fn put_global_ai_settings(
         set_global_ai_config(
             &state.db,
             &state.config.secrets_encryption_key,
-            &req.provider,
+            &fields,
             &api_key,
-            req.model.as_deref(),
             &admin.0.sub,
         )
         .await?;
@@ -346,17 +447,12 @@ pub async fn put_global_ai_settings(
         "admin.global_ai_settings_update",
         &admin.0.sub,
         None,
-        serde_json::json!({ "provider": &req.provider }),
+        serde_json::json!({ "provider": fields.provider }),
         None,
     )
     .await;
 
-    Ok(Json(AiSettingsResponse {
-        provider: Some(req.provider),
-        has_api_key: true,
-        model: req.model,
-        has_global_fallback: None,
-    }))
+    Ok(Json(AiSettingsResponse::saved(&fields)))
 }
 
 /// DELETE /api/admin/settings/ai
