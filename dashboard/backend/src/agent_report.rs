@@ -7,7 +7,7 @@
 use std::fmt;
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde::Deserialize;
 
 use crate::shell::{self, TokenUsage};
@@ -159,17 +159,18 @@ enum RawOutcome {
     CloseIssue,
 }
 
-/// Parse the stdout of `claude -p --output-format json --json-schema <schema()>`.
-pub fn parse_cli_output(stdout: &str) -> ReportRun {
+/// Parse the stdout of `claude -p --output-format json --json-schema <schema()>`. Each of
+/// `secrets` (such as the task's AI key) is redacted from the report's text.
+pub fn parse_cli_output(stdout: &str, secrets: &[&str]) -> ReportRun {
     let stdout = stdout.trim();
     let usage = shell::extract_token_usage(stdout);
     ReportRun {
         usage,
-        report: parse_report(stdout),
+        report: parse_report(stdout, secrets),
     }
 }
 
-fn parse_report(stdout: &str) -> Result<AgentReport, ReportError> {
+fn parse_report(stdout: &str, secrets: &[&str]) -> Result<AgentReport, ReportError> {
     let v: serde_json::Value =
         serde_json::from_str(stdout).map_err(|e| ReportError::NotJson(e.to_string()))?;
     let subtype = v["subtype"].as_str().unwrap_or("unknown");
@@ -182,10 +183,10 @@ fn parse_report(stdout: &str) -> Result<AgentReport, ReportError> {
     };
     let raw: RawReport =
         serde_json::from_value(raw).map_err(|e| ReportError::Invalid(e.to_string()))?;
-    validate(raw)
+    validate(raw, secrets)
 }
 
-fn validate(raw: RawReport) -> Result<AgentReport, ReportError> {
+fn validate(raw: RawReport, secrets: &[&str]) -> Result<AgentReport, ReportError> {
     let outcome = match (raw.outcome, raw.close_as) {
         (RawOutcome::Changes, _) => Outcome::Changes,
         (RawOutcome::NoChanges, _) => Outcome::NoChanges,
@@ -195,9 +196,11 @@ fn validate(raw: RawReport) -> Result<AgentReport, ReportError> {
         }
     };
 
-    let title = neutralize(&truncate(&one_line(&raw.title), TITLE_MAX));
-    let body = neutralize(&truncate(&multiline(&raw.body), BODY_MAX));
-    let reason = neutralize(&truncate(&multiline(&raw.reason), REASON_MAX));
+    // Redact before cutting, so no part of a secret survives at the cut.
+    let clean = |text: String, max: usize| neutralize(&truncate(&redact(&text, secrets), max));
+    let title = clean(one_line(&raw.title), TITLE_MAX);
+    let body = clean(multiline(&raw.body), BODY_MAX);
+    let reason = clean(multiline(&raw.reason), REASON_MAX);
 
     if outcome == Outcome::Changes && title.is_empty() {
         return Err(ReportError::Invalid("empty title".into()));
@@ -244,52 +247,67 @@ fn truncate(s: &str, max: usize) -> String {
     cut
 }
 
-/// An issue reference: `#12`, `owner/repo#12`, or an issue URL.
-const ISSUE_REF: &str = r"(?:[\w.-]+/[\w.-]+)?#\d+|https://github\.com/[\w.-]+/[\w.-]+/issues/\d+";
-
-static CLOSING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*(?:{ISSUE_REF})(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+)(?:{ISSUE_REF}))*"
-    ))
-    .unwrap()
+/// Credentials the report could have picked up from the agent's session. Not Sentry's
+/// scrubber: that one also blanks every long word, commit SHAs included.
+static SECRET_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    [
+        (
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+            "[redacted]",
+        ),
+        // Anthropic (sk-ant-), OpenRouter (sk-or-), OpenAI
+        (r"\bsk-[A-Za-z0-9_-]{20,}", "[redacted]"),
+        (
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})",
+            "[redacted]",
+        ),
+        (r"\bxox[abprs]-[A-Za-z0-9-]{10,}", "[redacted]"),
+        (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[redacted]"),
+        (r"\beyJ[\w-]+\.[\w-]+\.[\w-]+", "[redacted]"),
+        (
+            r#"(?i)\b([\w-]*(?:api[_-]?key|token|passw(?:or)?d|secret|credential)s?)(\s*[:=]\s*)(["']?)[^\s"'`]{8,}"#,
+            "${1}${2}${3}[redacted]",
+        ),
+    ]
+    .into_iter()
+    .map(|(pattern, replacement)| (Regex::new(pattern).unwrap(), replacement))
+    .collect()
 });
-static REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(ISSUE_REF).unwrap());
-static MENTION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(^|[^\w`])@([A-Za-z0-9])").unwrap());
-/// Fenced blocks (an unclosed one runs to the end) and inline code spans.
-static CODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)```.*?(?:```|\z)|`[^`\n]*`").unwrap());
 
-/// Keep the agent's text from acting on GitHub by itself: a closing keyword ("Fixes #12")
-/// would close that issue when the PR merges, and an @mention notifies that person or team.
-/// References keep their text inside backticks, and mentions get a zero-width space after
-/// the `@`. Tekton writes its own `Closes #N` for the source issue.
-///
-/// Closing keywords are escaped everywhere, code included: `CODE` is looser than GitHub's
-/// Markdown, so text it takes for code could render as prose. Mentions skip code, where
-/// decorators like `@pytest.fixture` are common and a miss only notifies someone.
-fn neutralize(s: &str) -> String {
-    let s = CLOSING.replace_all(s, |caps: &Captures| {
-        REF.replace_all(&caps[0], |r: &Captures| format!("`{}`", &r[0]))
-            .into_owned()
-    });
-    let mut out = String::with_capacity(s.len());
-    let mut last = 0;
-    for code in CODE.find_iter(&s) {
-        out.push_str(&escape_mentions(&s[last..code.start()]));
-        out.push_str(code.as_str());
-        last = code.end();
+/// Replace each of `secrets` and anything shaped like a credential with `[redacted]`.
+fn redact(s: &str, secrets: &[&str]) -> String {
+    let mut s = s.to_string();
+    for secret in secrets.iter().map(|x| x.trim()).filter(|x| x.len() >= 8) {
+        s = s.replace(secret, "[redacted]");
     }
-    out.push_str(&escape_mentions(&s[last..]));
-    out
+    for (pattern, replacement) in SECRET_PATTERNS.iter() {
+        s = pattern.replace_all(&s, *replacement).into_owned();
+    }
+    s
 }
 
-fn escape_mentions(s: &str) -> String {
-    MENTION
-        .replace_all(s, |caps: &Captures| {
-            format!("{}@\u{200B}{}", &caps[1], &caps[2])
-        })
-        .into_owned()
+/// HTML entities, which could spell out `#` or `@` (`&#35;`, `&commat;`).
+static ENTITY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"&(#|[A-Za-z][A-Za-z0-9]*;)").unwrap());
+/// `#12`, `owner/repo#12`, `GH-12`.
+static SHORT_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(#|\bGH-)(\d)").unwrap());
+/// Issue and PR URLs, with any scheme or `www.`.
+static URL_REF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/)(\d)").unwrap()
+});
+static MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\w])@([A-Za-z0-9])").unwrap());
+
+/// Keep the agent's text from acting on GitHub by itself: a reference after a closing keyword
+/// ("Fixes #12") would close that issue when the PR merges, and an @mention notifies that
+/// person or team. Markdown has too many ways to hide what renders next to a keyword (HTML
+/// comments, escapes, entities, code that isn't code), so every reference and mention is made
+/// inert, code included: a zero-width space after the `#`, `GH-` or `@`, or before the number
+/// of an issue URL, and entities are escaped. Tekton writes its own `Closes #N`.
+fn neutralize(s: &str) -> String {
+    let s = ENTITY.replace_all(s, "&amp;$1");
+    let s = SHORT_REF.replace_all(&s, "$1\u{200B}$2");
+    let s = URL_REF.replace_all(&s, "$1\u{200B}$2");
+    MENTION.replace_all(&s, "$1@\u{200B}$2").into_owned()
 }
 
 #[cfg(test)]
@@ -309,18 +327,21 @@ mod tests {
     }
 
     fn report(structured: serde_json::Value) -> Result<AgentReport, ReportError> {
-        parse_cli_output(&cli_output(structured)).report
+        parse_cli_output(&cli_output(structured), &[]).report
     }
 
     #[test]
     fn parses_the_staging_run() {
         // The output of the manual run on staging (Claude Code 2.1.80), trimmed.
-        let run = parse_cli_output(&cli_output(serde_json::json!({
-            "outcome": "changes",
-            "title": "Change index message to French",
-            "body": "## Summary\n\nResolves #30: Change index message to be in French instead.",
-            "reason": "The index route's message was changed as requested in the issue."
-        })));
+        let run = parse_cli_output(
+            &cli_output(serde_json::json!({
+                "outcome": "changes",
+                "title": "Change index message to French",
+                "body": "## Summary\n\nResolves #30: Change index message to be in French instead.",
+                "reason": "The index route's message was changed as requested in the issue."
+            })),
+            &[],
+        );
         let usage = run.usage.unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens), (12, 345));
         assert_eq!(usage.cost_usd, 0.0173736);
@@ -329,7 +350,7 @@ mod tests {
         assert_eq!(report.title, "Change index message to French");
         assert_eq!(
             report.body,
-            "## Summary\n\nResolves `#30`: Change index message to be in French instead."
+            "## Summary\n\nResolves #\u{200B}30: Change index message to be in French instead."
         );
     }
 
@@ -367,13 +388,13 @@ mod tests {
     #[test]
     fn cli_failures() {
         assert!(matches!(
-            parse_cli_output("not json").report,
+            parse_cli_output("not json", &[]).report,
             Err(ReportError::NotJson(_))
         ));
         let failed = serde_json::json!({
             "type": "result", "subtype": "error_max_turns", "is_error": true, "total_cost_usd": 0.01
         });
-        let run = parse_cli_output(&failed.to_string());
+        let run = parse_cli_output(&failed.to_string(), &[]);
         assert_eq!(run.report, Err(ReportError::Cli("error_max_turns".into())));
         // A failed run still cost something.
         assert_eq!(run.usage.unwrap().cost_usd, 0.01);
@@ -382,7 +403,7 @@ mod tests {
         missing["subtype"] = "success".into();
         missing["is_error"] = false.into();
         assert_eq!(
-            parse_cli_output(&missing.to_string()).report,
+            parse_cli_output(&missing.to_string(), &[]).report,
             Err(ReportError::Missing)
         );
     }
@@ -415,21 +436,63 @@ mod tests {
     }
 
     #[test]
-    fn neutralizes_closing_keywords() {
+    fn makes_references_inert() {
+        let zw = '\u{200B}';
         let cases = [
-            ("Fixes #12", "Fixes `#12`"),
-            ("closes: #3 and more", "closes: `#3` and more"),
-            ("RESOLVED other/repo#7", "RESOLVED `other/repo#7`"),
-            ("Fix #1, #2 and #3", "Fix `#1`, `#2` and `#3`"),
-            ("Fixes #1, and #2", "Fixes `#1`, and `#2`"),
+            ("Fixes #12".to_string(), format!("Fixes #{zw}12")),
             (
-                "fixed https://github.com/o/r/issues/9.",
-                "fixed `https://github.com/o/r/issues/9`.",
+                "closes: other/repo#3".into(),
+                format!("closes: other/repo#{zw}3"),
             ),
-            // Not closing keywords: left alone.
-            ("See #12", "See #12"),
-            ("prefix #12", "prefix #12"),
-            ("Fixes `#12`", "Fixes `#12`"),
+            ("Fix GH-7".into(), format!("Fix GH-{zw}7")),
+            // The bypasses from the review: comments, escapes, entities, other URL forms.
+            ("Fixes <!-- -->#12".into(), format!("Fixes <!-- -->#{zw}12")),
+            ("Fixes \\#12".into(), format!("Fixes \\#{zw}12")),
+            (
+                "Fixes&nbsp;&#35;12".into(),
+                format!("Fixes&amp;nbsp;&amp;#{zw}35;12"),
+            ),
+            (
+                "fixes http://www.github.com/o/r/issues/9".into(),
+                format!("fixes http://www.github.com/o/r/issues/{zw}9"),
+            ),
+            (
+                "see github.com/o/r/pull/4".into(),
+                format!("see github.com/o/r/pull/{zw}4"),
+            ),
+            (
+                "```\nfixes #4\n```".into(),
+                format!("```\nfixes #{zw}4\n```"),
+            ),
+            // Not references: left alone.
+            (
+                "## Summary, C#, #abc, &copy".into(),
+                "## Summary, C#, #abc, &copy".into(),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(neutralize(&input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn makes_mentions_inert() {
+        let zw = '\u{200B}';
+        let cases = [
+            ("ping @alice", format!("ping @{zw}alice")),
+            ("@lambdaclass/team", format!("@{zw}lambdaclass/team")),
+            ("(@bob)", format!("(@{zw}bob)")),
+            // The bypasses from the review: things that look like code but render as prose.
+            (
+                "see ``` @org/everyone",
+                format!("see ``` @{zw}org/everyone"),
+            ),
+            ("\\`@alice\\`", format!("\\`@{zw}alice\\`")),
+            ("&commat;carol", "&amp;commat;carol".to_string()),
+            // Code too: a zero-width space in a decorator is the price.
+            ("`@pytest.fixture`", format!("`@{zw}pytest.fixture`")),
+            ("mail me at a@b.com", "mail me at a@b.com".to_string()),
+            ("@ alone", "@ alone".to_string()),
         ];
         for (input, want) in cases {
             assert_eq!(neutralize(input), want, "{input}");
@@ -437,32 +500,67 @@ mod tests {
     }
 
     #[test]
-    fn neutralizes_mentions() {
-        let zw = '\u{200B}';
+    fn redacts_secrets() {
+        let key = "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
         let cases = [
-            ("ping @alice", format!("ping @{zw}alice")),
-            ("@lambdaclass/team", format!("@{zw}lambdaclass/team")),
-            ("(@bob)", format!("(@{zw}bob)")),
-            ("mail me at a@b.com", "mail me at a@b.com".to_string()),
-            ("`@types/node`", "`@types/node`".to_string()),
-            ("@ alone", "@ alone".to_string()),
-            // Mentions in code are left alone; closing keywords never are.
             (
-                "run `npm i @types/node`, then ask @bob",
-                format!("run `npm i @types/node`, then ask @{zw}bob"),
+                format!("the key is {key}"),
+                "the key is [redacted]".to_string(),
             ),
             (
-                "```\nfixes #4 @carol\n```\nfixes #5",
-                "```\nfixes `#4` @carol\n```\nfixes `#5`".to_string(),
+                "custom-secret-value-123 leaked".into(),
+                "[redacted] leaked".into(),
             ),
             (
-                "\\`Fixes #6\\` @dave",
-                format!("\\`Fixes `#6`\\` @{zw}dave"),
+                "ghp_abcdefghijklmnopqrstuvwxyz0123".into(),
+                "[redacted]".into(),
             ),
+            ("AWS AKIAABCDEFGHIJKLMNOP".into(), "AWS [redacted]".into()),
+            (
+                "jwt eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl".into(),
+                "jwt [redacted]".into(),
+            ),
+            (
+                "CLAUDE_CODE_OAUTH_TOKEN=abcdefgh12345".into(),
+                "CLAUDE_CODE_OAUTH_TOKEN=[redacted]".into(),
+            ),
+            (
+                "password: \"hunter2hunter2\"".into(),
+                "password: \"[redacted]\"".into(),
+            ),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----".into(),
+                "[redacted]".into(),
+            ),
+            // Not secrets: commit SHAs and ordinary prose stay.
+            (
+                "commit 0123456789abcdef0123456789abcdef01234567".into(),
+                "commit 0123456789abcdef0123456789abcdef01234567".into(),
+            ),
+            ("add a token check".into(), "add a token check".into()),
         ];
         for (input, want) in cases {
-            assert_eq!(neutralize(input), want, "{input}");
+            assert_eq!(
+                redact(&input, &["custom-secret-value-123", "short"]),
+                want,
+                "{input}"
+            );
         }
+
+        // Every field is redacted, before it is cut.
+        let r = parse_cli_output(
+            &cli_output(serde_json::json!({
+                "outcome": "no_changes",
+                "title": format!("Leak {key}"),
+                "body": "",
+                "reason": format!("{} {key}", "x".repeat(REASON_MAX - 10)),
+            })),
+            &[],
+        )
+        .report
+        .unwrap();
+        assert_eq!(r.title, "Leak [redacted]");
+        assert!(!r.reason.contains("sk-ant"));
     }
 
     #[test]

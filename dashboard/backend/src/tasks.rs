@@ -1332,21 +1332,16 @@ const REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Lines of `git diff --stat` shown to the report, counted from the end (the summary line).
 const REPORT_DIFF_STAT_LINES: usize = 60;
 
-/// The agent's report on its turn (#208), and whether the branch differs from its base.
-struct TurnReport {
-    branch_has_changes: bool,
-    run: agent_report::ReportRun,
-}
-
-/// Ask a second Claude in the agent's container for a report on the turn. It resumes a fork
-/// of the agent's session, so it knows what was done, but it has no tools and saves no
-/// session: the next `--continue` still resumes the agent's own.
+/// Ask a second Claude in the agent's container for a report on the turn (#208). It resumes
+/// a fork of the agent's session, so it knows what was done, but it has no tools and saves
+/// no session: the next `--continue` still resumes the agent's own.
 async fn run_agent_report(
     ai: &settings::UserAiConfig,
     agent_name: &str,
     base_branch: &str,
-) -> TurnReport {
-    // The working tree against the base, so changes count whether or not they were pushed.
+) -> agent_report::ReportRun {
+    // Context for the report only: it comes from the agent's container, so nothing is
+    // decided on it.
     let diff_stat = match shell::agent_exec_capture(
         agent_name,
         &format!(
@@ -1356,19 +1351,15 @@ async fn run_agent_report(
     )
     .await
     {
-        Ok(stat) => stat,
+        Ok(stat) => {
+            let lines: Vec<&str> = stat.lines().collect();
+            lines[lines.len().saturating_sub(REPORT_DIFF_STAT_LINES)..].join("\n")
+        }
         Err(e) => {
-            return TurnReport {
-                // Unknown, so nothing that needs an unchanged branch can happen.
-                branch_has_changes: true,
-                run: agent_report::ReportRun::failed(agent_report::ReportError::Exec(
-                    e.to_string(),
-                )),
-            };
+            tracing::warn!("Could not read the diff stat for the agent report: {e}");
+            String::new()
         }
     };
-    let lines: Vec<&str> = diff_stat.lines().collect();
-    let diff_stat = lines[lines.len().saturating_sub(REPORT_DIFF_STAT_LINES)..].join("\n");
 
     let cmd = format!(
         "source /home/agent/.env.sh 2>/dev/null ; {} && cd /home/agent/repo && \
@@ -1378,9 +1369,9 @@ async fn run_agent_report(
         shq(&agent_report::schema()),
         shq(&agent_report::prompt(&diff_stat)),
     );
-    let run = match shell::agent_exec_output(agent_name, &cmd, REPORT_TIMEOUT).await {
+    match shell::agent_exec_output(agent_name, &cmd, REPORT_TIMEOUT).await {
         Ok(out) if !out.stdout.is_empty() => {
-            agent_report::parse_cli_output(&String::from_utf8_lossy(&out.stdout))
+            agent_report::parse_cli_output(&String::from_utf8_lossy(&out.stdout), &[&ai.api_key])
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1392,10 +1383,6 @@ async fn run_agent_report(
             )))
         }
         Err(e) => agent_report::ReportRun::failed(agent_report::ReportError::Exec(e.to_string())),
-    };
-    TurnReport {
-        branch_has_changes: !diff_stat.trim().is_empty(),
-        run,
     }
 }
 
@@ -3811,7 +3798,16 @@ pub async fn create_pr(
     // The person who clicks Create PR opens it with their own token, so GitHub won't let
     // them approve it themselves.
     let token = auth::github_token_for(&state, &user.0.sub).await?;
-    open_pr_for_task(&state.db, &state.config, &token, &task, &user.0.sub, None).await?;
+    open_pr_for_task(
+        &state.db,
+        &state.config,
+        &token,
+        &task,
+        &user.0.sub,
+        None,
+        false,
+    )
+    .await?;
 
     let updated_task = fetch_task(&state.db, &id)
         .await?
@@ -3892,7 +3888,8 @@ async fn find_open_pr_for_branch(
 /// Open a PR for the task's branch with `token` (the clicking user's, or the App's for
 /// intake tasks) and record it on the task, audited as `acting_user`. If GitHub reports that
 /// the branch already has a PR (e.g. the agent opened one), that PR is recorded. With
-/// `report`, the agent's report (#208) sets the PR's title and body.
+/// `report`, the agent's report (#208) sets the PR's title and body. With `by_app`, the App
+/// opened it, so Tekton remembers the text it wrote and may update it later.
 async fn open_pr_for_task(
     db: &PgPool,
     config: &Config,
@@ -3900,6 +3897,7 @@ async fn open_pr_for_task(
     task: &Task,
     acting_user: &str,
     report: Option<&AgentReport>,
+    by_app: bool,
 ) -> Result<(String, i32), AppError> {
     let branch_name = task
         .branch_name
@@ -3973,12 +3971,13 @@ async fn open_pr_for_task(
 
     // Only the first writer records the PR (the Create PR button can race the auto-PR).
     let updated = sqlx::query(
-        "UPDATE tasks SET pr_url = $1, pr_number = $2, updated_at = NOW() \
+        "UPDATE tasks SET pr_url = $1, pr_number = $2, pr_tekton_hash = $4, updated_at = NOW() \
          WHERE id = $3 AND pr_url IS NULL",
     )
     .bind(&pr_url)
     .bind(pr_number)
     .bind(&task.id)
+    .bind((by_app && !existing).then(|| pr_text_hash(&title, &body)))
     .execute(db)
     .await?;
     if updated.rows_affected() == 0 {
@@ -4085,7 +4084,8 @@ enum TurnAction {
     Nothing,
 }
 
-/// Facts Tekton checked itself; the report only picks among what they allow.
+/// Facts from Tekton's own records and from GitHub, never from the agent's container or the
+/// report; the report only picks among what they allow.
 #[derive(Debug, Clone, Copy)]
 struct TurnState {
     pushed: bool,
@@ -4160,18 +4160,14 @@ async fn after_intake_turn(
     };
 
     log_and_send(db, task_id, tx, "[STEP] Asking the agent for its report...");
-    let turn = match task_ai_config(db, &config.secrets_encryption_key, task_id, acting_user).await
-    {
+    let run = match task_ai_config(db, &config.secrets_encryption_key, task_id, acting_user).await {
         Ok(ai) => run_agent_report(&ai, agent_name, &task.base_branch).await,
-        Err(e) => TurnReport {
-            branch_has_changes: true,
-            run: agent_report::ReportRun::failed(agent_report::ReportError::Exec(e.to_string())),
-        },
+        Err(e) => agent_report::ReportRun::failed(agent_report::ReportError::Exec(e.to_string())),
     };
-    if let Some(usage) = &turn.run.usage {
+    if let Some(usage) = &run.usage {
         increment_token_usage(db, task_id, usage).await;
     }
-    let report = match &turn.run.report {
+    let report = match &run.report {
         Ok(report) => {
             log_and_send(
                 db,
@@ -4191,10 +4187,30 @@ async fn after_intake_turn(
             None
         }
     };
+    let pushed = outcome == PushOutcome::Pushed;
+    let has_pr = task.pr_url.is_some();
+    // Only a close needs it, and an unknown answer blocks the close.
+    let branch_has_changes = match report.map(|r| r.outcome) {
+        Some(Outcome::CloseIssue(_)) if !pushed && !has_pr => {
+            match branch_ahead_of_base(config, &task).await {
+                Ok(ahead) => ahead,
+                Err(e) => {
+                    log_and_send(
+                        db,
+                        task_id,
+                        tx,
+                        &format!("[WARN] Could not compare the branch with its base: {e}"),
+                    );
+                    true
+                }
+            }
+        }
+        _ => true,
+    };
     let state = TurnState {
-        pushed: outcome == PushOutcome::Pushed,
-        has_pr: task.pr_url.is_some(),
-        branch_has_changes: turn.branch_has_changes,
+        pushed,
+        has_pr,
+        branch_has_changes,
         has_issue: origin.issue_number.is_some(),
     };
     let action = decide_turn_action(state, report);
@@ -4241,7 +4257,7 @@ async fn apply_turn_action(
             log_and_send(db, task_id, tx, "[STEP] Opening pull request...");
             let report = report.as_ref();
             let opened = with_app_token(config, &task.repo, Access::OPEN_PR, |token| async move {
-                open_pr_for_task(db, config, &token, task, acting_user, report).await
+                open_pr_for_task(db, config, &token, task, acting_user, report, true).await
             })
             .await;
             match opened {
@@ -4278,6 +4294,12 @@ async fn apply_turn_action(
             .await;
             match updated {
                 Ok(()) => log_and_send(db, task_id, tx, "[STEP] Updated the pull request."),
+                Err(AppError::BadRequest(why)) => log_and_send(
+                    db,
+                    task_id,
+                    tx,
+                    &format!("[STEP] Left the pull request as it is: {why}."),
+                ),
                 Err(e) => log_and_send(
                     db,
                     task_id,
@@ -4338,7 +4360,9 @@ async fn apply_turn_action(
 }
 
 /// Rewrite the task's PR title, and its body when the report has one, keeping Tekton's own
-/// parts of the body.
+/// parts of the body. Only a PR the App opened, and only while its title and body are still
+/// what Tekton last wrote: a PR a person opened, linked or edited is left alone
+/// (`AppError::BadRequest`).
 async fn update_pr_for_task(
     db: &PgPool,
     config: &Config,
@@ -4349,23 +4373,57 @@ async fn update_pr_for_task(
     let number = task
         .pr_number
         .filter(|&n| n > 0)
-        .ok_or_else(|| AppError::BadRequest("Task has no PR number".into()))?;
-    let mut patch = serde_json::json!({ "title": &report.title });
-    if !report.body.is_empty() {
-        patch["body"] = finish_pr_body(db, config, task, report.body.clone())
-            .await?
-            .into();
+        .ok_or_else(|| AppError::BadRequest("the task has no PR number".into()))?;
+    let written: Option<String> =
+        sqlx::query_scalar("SELECT pr_tekton_hash FROM tasks WHERE id = $1")
+            .bind(&task.id)
+            .fetch_one(db)
+            .await?;
+    let Some(written) = written else {
+        return Err(AppError::BadRequest(
+            "Tekton didn't open this pull request".into(),
+        ));
+    };
+    let url = format!("https://api.github.com/repos/{}/pulls/{number}", task.repo);
+    let pr = github_get(&url, token).await?;
+    let current_body = pr["body"].as_str().unwrap_or_default();
+    if pr_text_hash(pr["title"].as_str().unwrap_or_default(), current_body) != written {
+        return Err(AppError::BadRequest(
+            "the pull request was edited on GitHub".into(),
+        ));
     }
+
+    let body = if report.body.is_empty() {
+        current_body.to_string()
+    } else {
+        finish_pr_body(db, config, task, report.body.clone()).await?
+    };
     github_send(
         reqwest::Client::new()
-            .patch(format!(
-                "https://api.github.com/repos/{}/pulls/{number}",
-                task.repo
-            ))
-            .json(&patch),
+            .patch(&url)
+            .json(&serde_json::json!({ "title": &report.title, "body": &body })),
         token,
     )
-    .await
+    .await?;
+    sqlx::query("UPDATE tasks SET pr_tekton_hash = $1 WHERE id = $2 AND pr_tekton_hash = $3")
+        .bind(pr_text_hash(&report.title, &body))
+        .bind(&task.id)
+        .bind(&written)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Identifies the PR text Tekton last wrote, so it can tell whether someone edited it since.
+/// Line endings and surrounding whitespace don't count, in case GitHub normalizes them.
+fn pr_text_hash(title: &str, body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let normalize = |s: &str| s.replace("\r\n", "\n").trim().to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(normalize(title));
+    hasher.update([0u8]);
+    hasher.update(normalize(body));
+    format!("{:x}", hasher.finalize())
 }
 
 /// Comment `reason` on the task's source issue and close it. The issue is always the one the
@@ -4430,6 +4488,46 @@ async fn close_source_issue(
     Ok(())
 }
 
+/// Whether the task's branch on GitHub has commits its base doesn't, asked with the App's
+/// token rather than inside the agent's container.
+async fn branch_ahead_of_base(config: &Config, task: &Task) -> Result<bool, AppError> {
+    let Some(branch) = task.branch_name.as_deref() else {
+        return Ok(false);
+    };
+    let (repo, base) = (&task.repo, &task.base_branch);
+    let compare = with_app_token(config, repo, Access::READ, |token| async move {
+        github_get(
+            &format!("https://api.github.com/repos/{repo}/compare/{base}...{branch}"),
+            &token,
+        )
+        .await
+    })
+    .await?;
+    Ok(compare["ahead_by"].as_u64() != Some(0))
+}
+
+/// GET a GitHub REST resource with `token`, failing on a non-success status.
+async fn github_get(url: &str, token: &str) -> Result<serde_json::Value, AppError> {
+    let resp = reqwest::Client::new()
+        .get(url)
+        .header("Authorization", format!("token {token}"))
+        .header("User-Agent", "tekton-dashboard")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("GitHub API request failed: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(AppError::Internal(format!(
+            "GitHub API returned {status}: {text}"
+        )));
+    }
+    resp.json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to parse GitHub response: {e}")))
+}
+
 /// Send a GitHub REST request with `token`, failing on a non-success status.
 async fn github_send(request: reqwest::RequestBuilder, token: &str) -> Result<(), AppError> {
     let resp = request
@@ -4466,12 +4564,15 @@ pub async fn link_pr(
     // Extract PR number from URL (e.g. https://github.com/owner/repo/pull/123)
     let pr_number: Option<i32> = req.pr_url.rsplit('/').next().and_then(|s| s.parse().ok());
 
-    sqlx::query("UPDATE tasks SET pr_url = $1, pr_number = $2, updated_at = NOW() WHERE id = $3")
-        .bind(&req.pr_url)
-        .bind(pr_number)
-        .bind(&id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE tasks SET pr_url = $1, pr_number = $2, pr_tekton_hash = NULL, updated_at = NOW() \
+         WHERE id = $3",
+    )
+    .bind(&req.pr_url)
+    .bind(pr_number)
+    .bind(&id)
+    .execute(&state.db)
+    .await?;
 
     // Audit: task.pr_linked
     crate::audit::log_event(
@@ -4545,6 +4646,16 @@ mod tests {
             branch_has_changes,
             has_issue: true,
         }
+    }
+
+    #[test]
+    fn pr_text_hash_spots_edits_but_not_line_endings() {
+        let h = pr_text_hash("Title", "Line one\nLine two\n");
+        assert_eq!(h, pr_text_hash(" Title ", "Line one\r\nLine two"));
+        assert_ne!(h, pr_text_hash("Title", "Line one\nLine 2"));
+        assert_ne!(h, pr_text_hash("Title!", "Line one\nLine two"));
+        // Title and body can't trade text.
+        assert_ne!(pr_text_hash("ab", "c"), pr_text_hash("a", "bc"));
     }
 
     #[test]

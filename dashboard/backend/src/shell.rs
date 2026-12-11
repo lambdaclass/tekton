@@ -693,7 +693,8 @@ fn extract_action(line: &str) -> Option<RawAction> {
     }
 }
 
-/// Extract token usage and cost from a Claude stream-json "result" event.
+/// Extract token usage and cost from a Claude stream-json "result" event. The event comes
+/// from inside the agent's container, so negative or non-finite values count as zero.
 pub fn extract_token_usage(line: &str) -> Option<TokenUsage> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if v.get("type")?.as_str()? != "result" {
@@ -702,14 +703,17 @@ pub fn extract_token_usage(line: &str) -> Option<TokenUsage> {
     let input = v
         .pointer("/usage/input_tokens")
         .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     let output = v
         .pointer("/usage/output_tokens")
         .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     let cost = v
         .get("total_cost_usd")
         .and_then(|v| v.as_f64())
+        .filter(|c| c.is_finite() && *c > 0.0)
         .unwrap_or(0.0);
     if input == 0 && output == 0 && cost == 0.0 {
         return None;
@@ -875,6 +879,19 @@ fn format_tool_use(block: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_usage_ignores_negative_and_bogus_values() {
+        let u = extract_token_usage(
+            r#"{"type":"result","total_cost_usd":-5.0,"usage":{"input_tokens":-3,"output_tokens":7}}"#,
+        )
+        .unwrap();
+        assert_eq!((u.input_tokens, u.output_tokens, u.cost_usd), (0, 7, 0.0));
+        assert!(extract_token_usage(
+            r#"{"type":"result","total_cost_usd":-1.0,"usage":{"input_tokens":-1,"output_tokens":-1}}"#
+        )
+        .is_none());
+    }
 
     fn process_exists(pid: libc::pid_t) -> bool {
         // SAFETY: kill(2) with signal 0 only checks for existence.
