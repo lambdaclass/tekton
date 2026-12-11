@@ -667,7 +667,7 @@ fn extract_action(line: &str) -> Option<RawAction> {
 }
 
 /// Extract token usage and cost from a Claude stream-json "result" event.
-fn extract_token_usage(line: &str) -> Option<TokenUsage> {
+pub fn extract_token_usage(line: &str) -> Option<TokenUsage> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if v.get("type")?.as_str()? != "result" {
         return None;
