@@ -552,9 +552,7 @@ pub async fn agent_exec_claude_streaming(
                     buf.push_str(&text);
                 }
                 // Extract structured actions
-                if let Some(action) = extract_action(&line) {
-                    actions_clone.lock().await.push(action);
-                }
+                actions_clone.lock().await.extend(extract_actions(&line));
                 // Extract token usage and cost from result events
                 if let Some(u) = extract_token_usage(&line) {
                     let mut usage = usage_clone.lock().await;
@@ -562,7 +560,7 @@ pub async fn agent_exec_claude_streaming(
                     usage.output_tokens += u.output_tokens;
                     usage.cost_usd += u.cost_usd;
                 }
-                if let Some(formatted) = format_claude_event(&line) {
+                for formatted in format_claude_events(&line) {
                     let _ = tx.send(formatted);
                 }
             }
@@ -641,58 +639,52 @@ fn extract_claude_text(line: &str) -> Option<String> {
     }
 }
 
-/// Extract a structured action from a stream-json line.
-fn extract_action(line: &str) -> Option<RawAction> {
-    let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    let msg_type = v.get("type")?.as_str()?;
-
-    match msg_type {
-        "assistant" => {
-            let content = v.pointer("/message/content")?;
-            if let Some(arr) = content.as_array() {
-                for block in arr {
-                    if let Some(block_type) = block.get("type").and_then(|t| t.as_str()) {
-                        match block_type {
-                            "tool_use" => {
-                                let name =
-                                    block.get("name").and_then(|n| n.as_str()).map(String::from);
-                                let input = block.get("input").cloned();
-                                let summary = format_tool_use_summary(block);
-                                return Some(RawAction {
-                                    action_type: "tool_use".into(),
-                                    tool_name: name,
-                                    tool_input: input,
-                                    summary,
-                                });
-                            }
-                            "text" => {
-                                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                                    if !text.trim().is_empty() {
-                                        let truncated: String = text.chars().take(200).collect();
-                                        return Some(RawAction {
-                                            action_type: "text".into(),
-                                            tool_name: None,
-                                            tool_input: None,
-                                            summary: Some(truncated),
-                                        });
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
+/// The structured actions in a stream-json line: one per tool_use or non-empty text block of
+/// an assistant message (maki and omp put several in one message), or one for a result.
+fn extract_actions(line: &str) -> Vec<RawAction> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Vec::new();
+    };
+    match v.get("type").and_then(|t| t.as_str()) {
+        Some("assistant") => assistant_blocks(&v)
+            .filter_map(|block| match block.get("type")?.as_str()? {
+                "tool_use" => Some(RawAction {
+                    action_type: "tool_use".into(),
+                    tool_name: block.get("name").and_then(|n| n.as_str()).map(String::from),
+                    tool_input: block.get("input").cloned(),
+                    summary: format_tool_use_summary(block),
+                }),
+                "text" => {
+                    let text = block.get("text")?.as_str()?;
+                    if text.trim().is_empty() {
+                        return None;
                     }
+                    Some(RawAction {
+                        action_type: "text".into(),
+                        tool_name: None,
+                        tool_input: None,
+                        summary: Some(text.chars().take(200).collect()),
+                    })
                 }
-            }
-            None
-        }
-        "result" => Some(RawAction {
+                _ => None,
+            })
+            .collect(),
+        Some("result") => vec![RawAction {
             action_type: "result".into(),
             tool_name: None,
             tool_input: None,
-            summary: Some("Claude finished".into()),
-        }),
-        _ => None,
+            summary: Some("Agent finished".into()),
+        }],
+        _ => Vec::new(),
     }
+}
+
+/// The content blocks of an assistant message line.
+fn assistant_blocks(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    v.pointer("/message/content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
 }
 
 /// Extract token usage and cost from a Claude stream-json "result" event.
@@ -723,160 +715,154 @@ fn extract_token_usage(line: &str) -> Option<TokenUsage> {
     })
 }
 
-/// Generate a human-readable summary for a tool_use block.
-fn format_tool_use_summary(block: &serde_json::Value) -> Option<String> {
+/// A tool_use block as an icon and a short description. Claude Code names its tools `Read`,
+/// `Bash`, ... and takes `file_path`; maki and omp name them `read`, `bash`, ... and take
+/// `path`.
+fn describe_tool_use(block: &serde_json::Value) -> Option<(&'static str, String)> {
     let name = block.get("name")?.as_str()?;
     let input = block.get("input").unwrap_or(&serde_json::Value::Null);
-
-    let summary = match name {
-        "Read" => {
-            let path = input
-                .get("file_path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            format!("Reading {path}")
-        }
-        "Edit" => {
-            let path = input
-                .get("file_path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            format!("Editing {path}")
-        }
-        "Write" => {
-            let path = input
-                .get("file_path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            format!("Writing {path}")
-        }
-        "Grep" => {
-            let pattern = input
-                .get("pattern")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            format!("Searching for \"{pattern}\"")
-        }
-        "Glob" => {
-            let pattern = input
-                .get("pattern")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            format!("Globbing \"{pattern}\"")
-        }
-        "Bash" => {
-            let cmd = input
-                .get("command")
-                .and_then(|c| c.as_str())
-                .unwrap_or("...");
-            let truncated: String = cmd.chars().take(100).collect();
-            format!("Running: {truncated}")
-        }
-        "Task" => "Spawning sub-agent".to_string(),
-        _ => format!("Using tool: {name}"),
+    let arg = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+            .unwrap_or("...")
+            .to_string()
     };
-    Some(summary)
+    let path = || arg(&["file_path", "path"]);
+    Some(match name.to_ascii_lowercase().as_str() {
+        "read" => ("⚡", format!("Reading {}", path())),
+        "edit" => ("✏️", format!("Editing {}", path())),
+        "write" => ("✏️", format!("Writing {}", path())),
+        "grep" => ("🔍", format!("Searching for \"{}\"", arg(&["pattern"]))),
+        "glob" | "find" => ("🔍", format!("Globbing \"{}\"", arg(&["pattern"]))),
+        "bash" => {
+            let truncated: String = arg(&["command"]).chars().take(100).collect();
+            ("🖥️", format!("Running: {truncated}"))
+        }
+        "task" => ("🚀", "Spawning sub-agent".to_string()),
+        _ => ("🔧", format!("Using tool: {name}")),
+    })
 }
 
-/// Parse a stream-json line from Claude and format it as a human-readable log line.
-fn format_claude_event(line: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+/// Generate a human-readable summary for a tool_use block.
+fn format_tool_use_summary(block: &serde_json::Value) -> Option<String> {
+    describe_tool_use(block).map(|(_, text)| text)
+}
 
-    let msg_type = v.get("type")?.as_str()?;
-
-    match msg_type {
-        "assistant" => {
-            // Look inside message.content for tool_use or text blocks
-            let content = v.pointer("/message/content")?;
-            if let Some(arr) = content.as_array() {
-                for block in arr {
-                    if let Some(block_type) = block.get("type").and_then(|t| t.as_str()) {
-                        match block_type {
-                            "tool_use" => return format_tool_use(block),
-                            "text" => {
-                                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                                    if text.trim().is_empty() {
-                                        return None;
-                                    }
-                                    let truncated: String = text.chars().take(200).collect();
-                                    return Some(format!("💬 {truncated}"));
-                                }
-                            }
-                            _ => {}
-                        }
+/// A stream-json line as human-readable log lines: one per tool_use or text block.
+fn format_claude_events(line: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Vec::new();
+    };
+    match v.get("type").and_then(|t| t.as_str()) {
+        Some("assistant") => assistant_blocks(&v)
+            .filter_map(|block| match block.get("type")?.as_str()? {
+                "tool_use" => format_tool_use(block),
+                "text" => {
+                    let text = block.get("text")?.as_str()?;
+                    if text.trim().is_empty() {
+                        return None;
                     }
+                    Some(format!("💬 {}", text.chars().take(200).collect::<String>()))
                 }
-            }
-            None
-        }
-        "content_block_start" => {
-            let block = v.get("content_block")?;
-            if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
-                return format_tool_use(block);
-            }
-            None
-        }
-        "result" => Some("✅ Claude finished".to_string()),
-        _ => None,
+                _ => None,
+            })
+            .collect(),
+        Some("content_block_start") => v
+            .get("content_block")
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+            .and_then(format_tool_use)
+            .into_iter()
+            .collect(),
+        Some("result") => vec!["✅ Agent finished".to_string()],
+        _ => Vec::new(),
     }
 }
 
 fn format_tool_use(block: &serde_json::Value) -> Option<String> {
-    let name = block.get("name")?.as_str()?;
-    let input = block.get("input").unwrap_or(&serde_json::Value::Null);
-
-    match name {
-        "Read" => {
-            let path = input
-                .get("file_path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            Some(format!("⚡ Reading {path}"))
-        }
-        "Edit" => {
-            let path = input
-                .get("file_path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            Some(format!("✏️ Editing {path}"))
-        }
-        "Write" => {
-            let path = input
-                .get("file_path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            Some(format!("✏️ Writing {path}"))
-        }
-        "Grep" => {
-            let pattern = input
-                .get("pattern")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            Some(format!("🔍 Searching for \"{pattern}\""))
-        }
-        "Glob" => {
-            let pattern = input
-                .get("pattern")
-                .and_then(|p| p.as_str())
-                .unwrap_or("...");
-            Some(format!("🔍 Globbing \"{pattern}\""))
-        }
-        "Bash" => {
-            let cmd = input
-                .get("command")
-                .and_then(|c| c.as_str())
-                .unwrap_or("...");
-            let truncated: String = cmd.chars().take(100).collect();
-            Some(format!("🖥️ Running: {truncated}"))
-        }
-        "Task" => Some("🚀 Spawning sub-agent...".to_string()),
-        _ => Some(format!("🔧 Using tool: {name}")),
-    }
+    let (icon, text) = describe_tool_use(block)?;
+    Some(match text.as_str() {
+        "Spawning sub-agent" => format!("{icon} {text}..."),
+        _ => format!("{icon} {text}"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the streaming loop gathers from a run's stdout.
+    fn replay(lines: &[String]) -> (String, Vec<RawAction>, TokenUsage, Vec<String>) {
+        let (mut text, mut actions, mut usage, mut logs) =
+            (String::new(), Vec::new(), TokenUsage::default(), Vec::new());
+        for line in lines {
+            if let Some(t) = extract_claude_text(line) {
+                text.push_str(&t);
+                text.push('\n');
+            }
+            actions.extend(extract_actions(line));
+            if let Some(u) = extract_token_usage(line) {
+                usage.input_tokens += u.input_tokens;
+                usage.output_tokens += u.output_tokens;
+            }
+            logs.extend(format_claude_events(line));
+        }
+        (text, actions, usage, logs)
+    }
+
+    fn tool_uses(actions: &[RawAction]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter(|a| a.action_type == "tool_use")
+            .filter_map(|a| a.summary.as_deref())
+            .collect()
+    }
+
+    #[test]
+    fn maki_stream_json_from_a_real_run() {
+        let lines: Vec<String> = include_str!("testdata/agent-streams/maki.jsonl")
+            .lines()
+            .map(String::from)
+            .collect();
+        let (text, actions, usage, logs) = replay(&lines);
+        let tools = tool_uses(&actions);
+        // Every block of a multi-block message counts, not only the first
+        assert_eq!(tools.len(), 8, "{tools:?}");
+        assert!(tools.contains(&"Reading calc.py"), "{tools:?}");
+        assert!(
+            tools.iter().any(|t| t.starts_with("Running: ")),
+            "{tools:?}"
+        );
+        assert!(tools.contains(&"Writing test_calc.py"), "{tools:?}");
+        assert!(!text.trim().is_empty());
+        assert_eq!((usage.input_tokens, usage.output_tokens), (30744, 505));
+        assert_eq!(logs.last().map(String::as_str), Some("✅ Agent finished"));
+    }
+
+    #[test]
+    fn omp_json_from_a_real_run() {
+        let mut adapter = crate::runtime::OmpAdapter::default();
+        let mut lines: Vec<String> = include_str!("testdata/agent-streams/omp.jsonl")
+            .lines()
+            .flat_map(|l| adapter.feed(l))
+            .collect();
+        lines.extend(adapter.result());
+        let (text, actions, usage, logs) = replay(&lines);
+        let tools = tool_uses(&actions);
+        assert_eq!(tools.len(), 9, "{tools:?}");
+        assert!(tools.iter().any(|t| t.starts_with("Editing ")), "{tools:?}");
+        assert!(tools.iter().any(|t| t.starts_with("Writing ")), "{tools:?}");
+        assert!(!text.trim().is_empty());
+        assert!(
+            usage.input_tokens > 50_000 && usage.output_tokens > 1_000,
+            "{usage:?}"
+        );
+        assert_eq!(
+            actions.iter().filter(|a| a.action_type == "result").count(),
+            1,
+            "one result, from agent_end"
+        );
+        assert_eq!(logs.last().map(String::as_str), Some("✅ Agent finished"));
+    }
 
     fn process_exists(pid: libc::pid_t) -> bool {
         // SAFETY: kill(2) with signal 0 only checks for existence.
