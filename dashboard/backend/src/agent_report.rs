@@ -308,9 +308,12 @@ static MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\w])@([A-Za
 /// person or team. Markdown has too many ways to hide what renders next to a keyword (HTML
 /// comments, escapes, entities, code that isn't code), so every reference and mention is made
 /// inert, code included: a zero-width space after the `#`, `GH-` or `@`, or before the number
-/// of an issue URL, and entities are escaped. Tekton writes its own `Closes #N`.
+/// of an issue URL, and entities and HTML comments are escaped. Tekton writes its own
+/// `Closes #N`.
 fn neutralize(s: &str) -> String {
     let s = ENTITY.replace_all(s, "&amp;$1");
+    // HTML comments would hide text from reviewers, or fake the preview webhook's marker.
+    let s = s.replace("<!--", "&lt;!--");
     let s = SHORT_REF.replace_all(&s, "$1\u{200B}$2");
     let s = URL_REF.replace_all(&s, "$1\u{200B}$2");
     MENTION.replace_all(&s, "$1@\u{200B}$2").into_owned()
@@ -452,7 +455,10 @@ mod tests {
             ),
             ("Fix GH-7".into(), format!("Fix GH-{zw}7")),
             // The bypasses from the review: comments, escapes, entities, other URL forms.
-            ("Fixes <!-- -->#12".into(), format!("Fixes <!-- -->#{zw}12")),
+            (
+                "Fixes <!-- -->#12".into(),
+                format!("Fixes &lt;!-- -->#{zw}12"),
+            ),
             ("Fixes \\#12".into(), format!("Fixes \\#{zw}12")),
             (
                 "Fixes&nbsp;&#35;12".into(),

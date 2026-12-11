@@ -4021,32 +4021,64 @@ fn default_pr_title(task: &Task) -> String {
         .collect()
 }
 
-/// Add what Tekton itself vouches for to a PR body: the preview, the source issue the PR
-/// closes, and the footer naming the requester and the task.
+/// Add what Tekton itself vouches for to a PR body: the source issue the PR closes, the
+/// footer naming the requester and the task, and the preview link.
 async fn finish_pr_body(
     db: &PgPool,
     config: &Config,
     task: &Task,
-    mut body: String,
+    body: String,
 ) -> Result<String, AppError> {
-    if let Some(ref url) = task.preview_url {
-        body.push_str(&format!("\n\n---\n\n🔗 **Preview:** {url}"));
-    }
     let origin = intake_origin(db, &task.id).await?;
-    if let Some(n) = origin.as_ref().and_then(|o| o.issue_number) {
-        body.push_str(&format!("\n\nCloses #{n}"));
-    }
+    let issue_number = origin.as_ref().and_then(|o| o.issue_number);
     let (requester, source_url) = match origin {
         Some(o) => (o.requested_by, o.source_url),
         None => (task.created_by.clone(), None),
     };
-    body.push_str(&pr_footer(
+    let footer = pr_footer(
         &config.dashboard_url(),
         &task.id,
         requester.as_deref(),
         source_url.as_deref(),
-    ));
-    Ok(body)
+    );
+    Ok(assemble_pr_body(
+        body,
+        issue_number,
+        &footer,
+        task.preview_url.as_deref(),
+    ))
+}
+
+/// The preview webhook (`server-config/preview-webhook`) owns the PR body from this marker to
+/// the end: it adds its preview link there whenever a PR with a preview lacks the marker.
+const PREVIEW_LINK_MARKER: &str = "<!-- preview-link -->";
+
+/// The body, `Closes #N`, the footer, then the preview link last and in the webhook's format,
+/// so the webhook finds its marker and leaves the PR alone.
+fn assemble_pr_body(
+    mut body: String,
+    issue_number: Option<u64>,
+    footer: &str,
+    preview_url: Option<&str>,
+) -> String {
+    if let Some(n) = issue_number {
+        body.push_str(&format!("\n\nCloses #{n}"));
+    }
+    body.push_str(footer);
+    if let Some(url) = preview_url {
+        body.push_str(&format!(
+            "\n\n{PREVIEW_LINK_MARKER}\n---\n**Preview:** {url}"
+        ));
+    }
+    body
+}
+
+/// `body` without the webhook's preview block, and that block (empty without one).
+fn split_preview_link(body: &str) -> (&str, &str) {
+    match body.find(PREVIEW_LINK_MARKER) {
+        Some(i) => (body[..i].trim_end(), &body[i..]),
+        None => (body, ""),
+    }
 }
 
 /// Names the requester and links the task, so a PR the App opened can be traced to them.
@@ -4407,7 +4439,12 @@ async fn update_pr_for_task(
     let body = if report.body.is_empty() {
         current_body.to_string()
     } else {
-        finish_pr_body(db, config, task, report.body.clone()).await?
+        let body = finish_pr_body(db, config, task, report.body.clone()).await?;
+        // Keep the preview block already on the PR: the webhook may have added more URLs.
+        match split_preview_link(current_body) {
+            (_, "") => body,
+            (_, block) => format!("{}\n\n{block}", split_preview_link(&body).0),
+        }
     };
     github_send(
         reqwest::Client::new()
@@ -4426,14 +4463,15 @@ async fn update_pr_for_task(
 }
 
 /// Identifies the PR text Tekton last wrote, so it can tell whether someone edited it since.
-/// Line endings and surrounding whitespace don't count, in case GitHub normalizes them.
+/// Line endings and surrounding whitespace don't count, in case GitHub normalizes them, and
+/// neither does the preview webhook's block, which the webhook rewrites on its own.
 fn pr_text_hash(title: &str, body: &str) -> String {
     use sha2::{Digest, Sha256};
     let normalize = |s: &str| s.replace("\r\n", "\n").trim().to_string();
     let mut hasher = Sha256::new();
     hasher.update(normalize(title));
     hasher.update([0u8]);
-    hasher.update(normalize(body));
+    hasher.update(normalize(split_preview_link(body).0));
     format!("{:x}", hasher.finalize())
 }
 
@@ -4657,6 +4695,48 @@ mod tests {
             branch_has_changes,
             has_issue: true,
         }
+    }
+
+    #[test]
+    fn pr_body_puts_the_preview_link_last_in_the_webhooks_format() {
+        let body = assemble_pr_body(
+            "Body".into(),
+            Some(32),
+            "\n\n---\n\nfooter",
+            Some("https://t-1.example"),
+        );
+        assert_eq!(
+            body,
+            "Body\n\nCloses #32\n\n---\n\nfooter\n\n<!-- preview-link -->\n---\n**Preview:** https://t-1.example"
+        );
+        assert_eq!(
+            split_preview_link(&body),
+            (
+                "Body\n\nCloses #32\n\n---\n\nfooter",
+                "<!-- preview-link -->\n---\n**Preview:** https://t-1.example"
+            )
+        );
+        assert_eq!(assemble_pr_body("Body".into(), None, "", None), "Body",);
+    }
+
+    #[test]
+    fn pr_text_hash_ignores_the_preview_webhooks_block() {
+        // What happened on staging: the webhook appended its block after Tekton's update.
+        let written = pr_text_hash("T", "Body\n\nfooter");
+        assert_eq!(
+            written,
+            pr_text_hash(
+                "T",
+                "Body\n\nfooter\n\n<!-- preview-link -->\n---\n**Preview:** https://t-1.example"
+            )
+        );
+        assert_ne!(
+            written,
+            pr_text_hash(
+                "T",
+                "Body edited\n\n<!-- preview-link -->\n---\n**Preview:** x"
+            )
+        );
     }
 
     #[test]
