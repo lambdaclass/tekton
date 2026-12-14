@@ -8,8 +8,6 @@ import {
   setGlobalAiSettings,
   deleteGlobalAiSettings,
   getMe,
-  type AiSettings,
-  type SetAiSettings,
 } from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -40,130 +38,9 @@ const PROVIDERS = [
     link: 'https://openrouter.ai/keys',
     linkLabel: 'Get an OpenRouter API key',
   },
-  {
-    value: 'openai-compatible',
-    label: 'OpenAI-compatible endpoint',
-    description: 'A self-hosted or third-party model behind an OpenAI-style API. Runs the maki and omp agents only, not Claude Code',
-    link: null,
-    linkLabel: 'API key for the endpoint',
-  },
 ] as const;
 
 type ProviderValue = (typeof PROVIDERS)[number]['value'];
-
-/** The base URL, model and context window of an OpenAI-compatible provider, as typed. */
-interface EndpointFields {
-  baseUrl: string;
-  model: string;
-  contextWindow: string;
-}
-
-function endpointFieldsFrom(settings: AiSettings | undefined): EndpointFields {
-  const saved = settings?.provider === 'openai-compatible';
-  return {
-    baseUrl: (saved && settings?.base_url) || '',
-    model: (saved && settings?.model) || '',
-    contextWindow: saved && settings?.context_window ? String(settings.context_window) : '',
-  };
-}
-
-/** The request for a provider, or an error to show instead. */
-function buildSettingsRequest(
-  provider: ProviderValue,
-  apiKey: string,
-  openrouterModel: string,
-  endpoint: EndpointFields,
-): SetAiSettings | string {
-  const req: SetAiSettings = { provider, ...(apiKey ? { api_key: apiKey } : {}) };
-  if (provider === 'openrouter') req.model = openrouterModel;
-  if (provider === 'openai-compatible') {
-    if (!endpoint.baseUrl.trim()) return 'Base URL is required';
-    if (!endpoint.model.trim()) return 'Model id is required';
-    req.base_url = endpoint.baseUrl.trim();
-    req.model = endpoint.model.trim();
-    if (endpoint.contextWindow.trim()) {
-      const n = Number(endpoint.contextWindow.trim());
-      if (!Number.isInteger(n) || n <= 0) return 'Context window must be a whole number of tokens';
-      req.context_window = n;
-    }
-  }
-  return req;
-}
-
-function connectedModel(settings: AiSettings | undefined): string | null {
-  if (!settings?.model) return null;
-  if (settings.provider === 'openrouter') {
-    return OPENROUTER_MODELS.find((m) => m.value === settings.model)?.label ?? settings.model;
-  }
-  if (settings.provider === 'openai-compatible') {
-    return `${settings.model} at ${settings.base_url ?? '?'}`;
-  }
-  return null;
-}
-
-function EndpointInputs({
-  idPrefix,
-  value,
-  onChange,
-}: {
-  idPrefix: string;
-  value: EndpointFields;
-  onChange: (v: EndpointFields) => void;
-}) {
-  return (
-    <div className="space-y-3">
-      <div className="space-y-2">
-        <Label htmlFor={`${idPrefix}-base-url`}>Base URL</Label>
-        <Input
-          id={`${idPrefix}-base-url`}
-          placeholder="https://llm.example.com/v1"
-          value={value.baseUrl}
-          onChange={(e) => onChange({ ...value, baseUrl: e.target.value })}
-        />
-      </div>
-      <div className="space-y-2">
-        <Label htmlFor={`${idPrefix}-model-id`}>Model id</Label>
-        <Input
-          id={`${idPrefix}-model-id`}
-          placeholder="qwen4-35b-a3b"
-          value={value.model}
-          onChange={(e) => onChange({ ...value, model: e.target.value })}
-        />
-      </div>
-      <div className="space-y-2">
-        <Label htmlFor={`${idPrefix}-context-window`}>Context window (tokens, optional)</Label>
-        <Input
-          id={`${idPrefix}-context-window`}
-          inputMode="numeric"
-          placeholder="128000"
-          value={value.contextWindow}
-          onChange={(e) => onChange({ ...value, contextWindow: e.target.value })}
-        />
-      </div>
-    </div>
-  );
-}
-
-function ProviderDescription({ p }: { p: (typeof PROVIDERS)[number] }) {
-  return (
-    <div className="text-xs text-muted-foreground">
-      {p.description}
-      {p.link && (
-        <>
-          {' '}—{' '}
-          <a
-            href={p.link}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="underline underline-offset-2 hover:text-foreground"
-          >
-            {p.linkLabel}
-          </a>
-        </>
-      )}
-    </div>
-  );
-}
 
 const OPENROUTER_MODELS = [
   { value: 'anthropic/claude-sonnet-4.6', label: 'Claude Sonnet 4.6 (recommended)', free: false },
@@ -195,11 +72,9 @@ export default function Settings() {
     ?? (settings?.provider === 'openrouter' && settings?.model ? settings.model : null)
     ?? OPENROUTER_MODELS[0].value;
   const [apiKey, setApiKey] = useState('');
-  const [userEndpoint, setUserEndpoint] = useState<EndpointFields | null>(null);
-  const endpoint = userEndpoint ?? endpointFieldsFrom(settings);
 
   const saveMutation = useMutation({
-    mutationFn: (data: SetAiSettings) => setAiSettings(data),
+    mutationFn: (data: { provider: string; api_key?: string; model?: string }) => setAiSettings(data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['ai-settings'] });
       setApiKey('');
@@ -230,11 +105,10 @@ export default function Settings() {
     ?? (globalSettings?.provider === 'openrouter' && globalSettings?.model ? globalSettings.model : null)
     ?? OPENROUTER_MODELS[0].value;
   const [globalApiKey, setGlobalApiKey] = useState('');
-  const [globalUserEndpoint, setGlobalUserEndpoint] = useState<EndpointFields | null>(null);
-  const globalEndpoint = globalUserEndpoint ?? endpointFieldsFrom(globalSettings);
 
   const globalSaveMutation = useMutation({
-    mutationFn: (data: SetAiSettings) => setGlobalAiSettings(data),
+    mutationFn: (data: { provider: string; api_key?: string; model?: string }) =>
+      setGlobalAiSettings(data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['global-ai-settings'] });
       queryClient.invalidateQueries({ queryKey: ['ai-settings'] });
@@ -261,20 +135,19 @@ export default function Settings() {
       toast.error('API key cannot be empty');
       return;
     }
-    const req = buildSettingsRequest(
-      globalProvider,
-      globalApiKey.trim(),
-      globalSelectedModel,
-      globalEndpoint,
-    );
-    if (typeof req === 'string') {
-      toast.error(req);
-      return;
-    }
-    globalSaveMutation.mutate(req);
+    const trimmed = globalApiKey.trim();
+    globalSaveMutation.mutate({
+      provider: globalProvider,
+      ...(trimmed ? { api_key: trimmed } : {}),
+      model: globalProvider === 'openrouter' ? globalSelectedModel : undefined,
+    });
   };
 
-  const globalConnectedModelLabel = connectedModel(globalSettings);
+  const globalConnectedModelLabel =
+    globalSettings?.provider === 'openrouter' && globalSettings.model
+      ? (OPENROUTER_MODELS.find((m) => m.value === globalSettings.model)?.label ??
+          globalSettings.model)
+      : null;
 
   const currentProvider = PROVIDERS.find((p) => p.value === selectedProvider)!;
 
@@ -283,15 +156,18 @@ export default function Settings() {
       toast.error('API key cannot be empty');
       return;
     }
-    const req = buildSettingsRequest(selectedProvider, apiKey.trim(), selectedModel, endpoint);
-    if (typeof req === 'string') {
-      toast.error(req);
-      return;
-    }
-    saveMutation.mutate(req);
+    const trimmed = apiKey.trim();
+    saveMutation.mutate({
+      provider: selectedProvider,
+      ...(trimmed ? { api_key: trimmed } : {}),
+      model: selectedProvider === 'openrouter' ? selectedModel : undefined,
+    });
   };
 
-  const connectedModelLabel = connectedModel(settings);
+  const connectedModelLabel =
+    settings?.provider === 'openrouter' && settings.model
+      ? (OPENROUTER_MODELS.find((m) => m.value === settings.model)?.label ?? settings.model)
+      : null;
 
   return (
     <div className="space-y-6 max-w-2xl">
@@ -313,7 +189,7 @@ export default function Settings() {
                 <div className="flex items-center justify-between rounded-md border px-4 py-3">
                   <div className="text-sm">
                     <span className="text-muted-foreground">Connected provider: </span>
-                    <span className="font-medium">
+                    <span className="font-medium capitalize">
                       {PROVIDERS.find((p) => p.value === settings.provider)?.label ??
                         settings.provider}
                     </span>
@@ -351,7 +227,17 @@ export default function Settings() {
                       />
                       <div className="space-y-0.5">
                         <div className="text-sm font-medium">{p.label}</div>
-                        <ProviderDescription p={p} />
+                        <div className="text-xs text-muted-foreground">
+                          {p.description} —{' '}
+                          <a
+                            href={p.link}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline underline-offset-2 hover:text-foreground"
+                          >
+                            {p.linkLabel}
+                          </a>
+                        </div>
                       </div>
                     </label>
                   ))}
@@ -383,10 +269,6 @@ export default function Settings() {
                     </div>
                   )}
                 </div>
-              )}
-
-              {selectedProvider === 'openai-compatible' && (
-                <EndpointInputs idPrefix="user" value={endpoint} onChange={setUserEndpoint} />
               )}
 
               <div className="space-y-2">
@@ -446,7 +328,7 @@ export default function Settings() {
                   <div className="flex items-center justify-between rounded-md border px-4 py-3">
                     <div className="text-sm">
                       <span className="text-muted-foreground">Connected provider: </span>
-                      <span className="font-medium">
+                      <span className="font-medium capitalize">
                         {PROVIDERS.find((p) => p.value === globalSettings.provider)?.label ??
                           globalSettings.provider}
                       </span>
@@ -486,7 +368,17 @@ export default function Settings() {
                         />
                         <div className="space-y-0.5">
                           <div className="text-sm font-medium">{p.label}</div>
-                          <ProviderDescription p={p} />
+                          <div className="text-xs text-muted-foreground">
+                            {p.description} —{' '}
+                            <a
+                              href={p.link}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="underline underline-offset-2 hover:text-foreground"
+                            >
+                              {p.linkLabel}
+                            </a>
+                          </div>
                         </div>
                       </label>
                     ))}
@@ -509,14 +401,6 @@ export default function Settings() {
                       ))}
                     </select>
                   </div>
-                )}
-
-                {globalProvider === 'openai-compatible' && (
-                  <EndpointInputs
-                    idPrefix="global"
-                    value={globalEndpoint}
-                    onChange={setGlobalUserEndpoint}
-                  />
                 )}
 
                 <div className="space-y-2">

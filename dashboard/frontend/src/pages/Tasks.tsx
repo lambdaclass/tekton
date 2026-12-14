@@ -7,8 +7,7 @@ import {
   listRepos,
   uploadImage,
   getMe,
-  AGENT_RUNTIMES,
-  type AgentRuntime,
+  listAgentSourceChoices,
   type ListTasksParams,
 } from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -136,8 +135,14 @@ export default function Tasks() {
   const [imageFiles, setImageFiles] = useState<File[]>([]);
   const [imagePreviews, setImagePreviews] = useState<string[]>([]);
   const [customBranch, setCustomBranch] = useState('');
-  // Kept between tasks, to run several on the same agent.
-  const [agentRuntime, setAgentRuntime] = useState<AgentRuntime>('claude');
+  // An agent source id, or '' for Claude Code on your settings. Kept between tasks, to run
+  // several with the same agent.
+  const [agentSource, setAgentSource] = useState('');
+  const { data: agentSources } = useQuery({
+    queryKey: ['agent-source-choices'],
+    queryFn: listAgentSourceChoices,
+  });
+  const agentSourceNames = agentSources && new Map(agentSources.map((a) => [a.id, a.name]));
   const [uploading, setUploading] = useState(false);
   const imageInputRef = useRef<HTMLInputElement>(null);
 
@@ -257,7 +262,7 @@ export default function Tasks() {
       base_branch: baseBranch || undefined,
       image_urls,
       custom_branch_name: customBranch || undefined,
-      agent_runtime: agentRuntime,
+      agent_source_id: agentSource ? Number(agentSource) : undefined,
     });
   };
 
@@ -387,24 +392,20 @@ export default function Tasks() {
                   />
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="agent-runtime">Agent</Label>
+                  <Label htmlFor="agent-source">Agent</Label>
                   <select
-                    id="agent-runtime"
-                    value={agentRuntime}
-                    onChange={(e) => setAgentRuntime(e.target.value as AgentRuntime)}
+                    id="agent-source"
+                    value={agentSource}
+                    onChange={(e) => setAgentSource(e.target.value)}
                     className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm"
                   >
-                    {AGENT_RUNTIMES.map((r) => (
-                      <option key={r.value} value={r.value}>
-                        {r.label}
+                    <option value="">Claude Code (your AI settings)</option>
+                    {agentSources?.map((a) => (
+                      <option key={a.id} value={String(a.id)}>
+                        {a.name}
                       </option>
                     ))}
                   </select>
-                  {agentRuntime !== 'claude' && (
-                    <p className="text-xs text-muted-foreground">
-                      Runs on the OpenAI-compatible provider set in Settings → AI Provider.
-                    </p>
-                  )}
                 </div>
               </div>
               <Button type="submit" disabled={createMutation.isPending || uploading}>
@@ -510,8 +511,10 @@ export default function Tasks() {
                     <div className="flex items-center gap-4 text-xs text-muted-foreground min-w-0">
                       <span className="shrink-0">{t.repo}</span>
                       <span className="shrink-0">{t.base_branch}</span>
-                      {t.agent_runtime && t.agent_runtime !== 'claude' && (
-                        <span className="shrink-0">{t.agent_runtime}</span>
+                      {t.agent_source_id != null && (
+                        <span className="shrink-0">
+                          {agentSourceNames?.get(t.agent_source_id) ?? t.agent_runtime}
+                        </span>
                       )}
                       {t.pr_url && (
                         <a

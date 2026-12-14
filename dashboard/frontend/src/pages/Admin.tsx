@@ -33,8 +33,21 @@ import {
   testSentrySource,
   getPreviewSettings,
   setPreviewSettings,
+  listAgentSources,
+  createAgentSource,
+  updateAgentSource,
+  deleteAgentSource,
+  HARNESSES,
 } from '@/lib/api';
-import type { PolicyPreset, IntakeSource, SentrySource, SentrySourceInput } from '@/lib/api';
+import type {
+  PolicyPreset,
+  IntakeSource,
+  SentrySource,
+  SentrySourceInput,
+  AgentSource,
+  AgentSourceInput,
+  AgentRuntime,
+} from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -49,7 +62,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
-import { Users, KeyRound, Shield, Building, Trash2, Plus, X, Settings, Zap, Eye, ScrollText, FlaskConical, Pencil, Info, Bug, Moon } from 'lucide-react';
+import { Users, KeyRound, Shield, Building, Trash2, Plus, X, Settings, Zap, Eye, ScrollText, FlaskConical, Pencil, Info, Bug, Moon, Bot } from 'lucide-react';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Navigate } from 'react-router-dom';
@@ -72,6 +85,7 @@ export default function Admin() {
       <PreviewSettingsSection queryClient={queryClient} />
       <PoliciesSection queryClient={queryClient} />
       <OrgPoliciesSection queryClient={queryClient} />
+      <AgentSourcesSection queryClient={queryClient} />
       <IntakeSourcesSection queryClient={queryClient} />
       <SentrySourcesSection queryClient={queryClient} />
     </div>
@@ -1326,6 +1340,335 @@ function OrgPoliciesSection({ queryClient }: { queryClient: ReturnType<typeof us
   );
 }
 
+
+const SELECT_CLASS =
+  'flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
+
+const AGENT_PROVIDERS = [
+  { value: 'openai-compatible', label: 'OpenAI-compatible endpoint' },
+  { value: 'anthropic', label: 'Anthropic API key' },
+  { value: 'anthropic-oauth', label: 'Claude OAuth token' },
+  { value: 'openrouter', label: 'OpenRouter' },
+];
+
+interface AgentSourceForm {
+  name: string;
+  harness: AgentRuntime;
+  provider: string;
+  base_url: string;
+  model: string;
+  context_window: string;
+  api_key: string;
+}
+
+const INITIAL_AGENT_SOURCE_FORM: AgentSourceForm = {
+  name: '',
+  harness: 'maki',
+  provider: 'openai-compatible',
+  base_url: '',
+  model: '',
+  context_window: '',
+  api_key: '',
+};
+
+/** The request for an agent source form, or an error to show instead. */
+function agentSourceInput(form: AgentSourceForm, creating: boolean): AgentSourceInput | string {
+  if (!form.name.trim()) return 'Name the agent source';
+  if (creating && !form.api_key.trim()) return 'An API key is required';
+  const openai = form.provider === 'openai-compatible';
+  if (openai && form.harness === 'claude') return 'Claude Code needs an Anthropic or OpenRouter provider';
+  if (!openai && form.harness !== 'claude') return `${form.harness} needs an OpenAI-compatible provider`;
+  const input: AgentSourceInput = {
+    name: form.name.trim(),
+    harness: form.harness,
+    provider: form.provider,
+    model: form.model.trim() || undefined,
+    api_key: form.api_key.trim() || undefined,
+  };
+  if (openai) {
+    if (!form.base_url.trim()) return 'Base URL is required';
+    if (!form.model.trim()) return 'Model id is required';
+    input.base_url = form.base_url.trim();
+    if (form.context_window.trim()) {
+      const n = Number(form.context_window.trim());
+      if (!Number.isInteger(n) || n <= 0) return 'Context window must be a whole number of tokens';
+      input.context_window = n;
+    }
+  }
+  return input;
+}
+
+function AgentSourcesSection({ queryClient }: { queryClient: ReturnType<typeof useQueryClient> }) {
+  const { data: sources, isLoading } = useQuery({ queryKey: ['agent-sources'], queryFn: listAgentSources });
+  // null: closed; 'new': creating; a source: editing it
+  const [editing, setEditing] = useState<AgentSource | 'new' | null>(null);
+  const [form, setForm] = useState<AgentSourceForm>({ ...INITIAL_AGENT_SOURCE_FORM });
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteId, setDeleteId] = useState<number | null>(null);
+
+  const invalidate = () => {
+    queryClient.invalidateQueries({ queryKey: ['agent-sources'] });
+    queryClient.invalidateQueries({ queryKey: ['agent-source-choices'] });
+    queryClient.invalidateQueries({ queryKey: ['admin-intake-sources'] });
+  };
+  const saveMutation = useMutation({
+    mutationFn: ({ id, data }: { id: number | null; data: AgentSourceInput }) =>
+      id === null ? createAgentSource(data) : updateAgentSource(id, data),
+    onSuccess: () => {
+      invalidate();
+      setEditing(null);
+    },
+  });
+  const deleteMutation = useMutation({
+    mutationFn: deleteAgentSource,
+    onSuccess: () => {
+      invalidate();
+      setDeleteId(null);
+    },
+  });
+
+  const open = (source: AgentSource | 'new') => {
+    setFormError(null);
+    saveMutation.reset();
+    setForm(
+      source === 'new'
+        ? { ...INITIAL_AGENT_SOURCE_FORM }
+        : {
+            name: source.name,
+            harness: source.harness,
+            provider: source.provider,
+            base_url: source.base_url ?? '',
+            model: source.model ?? '',
+            context_window: source.context_window ? String(source.context_window) : '',
+            api_key: '',
+          },
+    );
+    setEditing(source);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const creating = editing === 'new';
+    const input = agentSourceInput(form, creating);
+    if (typeof input === 'string') {
+      setFormError(input);
+      return;
+    }
+    setFormError(null);
+    saveMutation.mutate({ id: creating || editing === null ? null : editing.id, data: input });
+  };
+
+  const openai = form.provider === 'openai-compatible';
+
+  return (
+    <Card data-testid="agent-sources">
+      <CardHeader>
+        <div className="flex items-center justify-between">
+          <CardTitle className="flex items-center gap-2">
+            <Bot className="size-5" />
+            Agent Sources
+          </CardTitle>
+          <Button size="sm" onClick={() => open('new')}>
+            <Plus className="size-4 mr-1" />
+            Add Agent Source
+          </Button>
+        </div>
+        <p className="text-sm text-muted-foreground">
+          A harness and the model it runs on. Intake sources and new tasks can pick one; without
+          one, tasks run Claude Code on the usual AI settings.
+        </p>
+      </CardHeader>
+      <CardContent>
+        {isLoading ? (
+          <p className="text-muted-foreground text-sm">Loading agent sources...</p>
+        ) : !sources?.length ? (
+          <p className="text-muted-foreground text-sm">No agent sources yet.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b text-left text-xs uppercase tracking-wider text-muted-foreground">
+                  <th className="pb-2 pr-4 font-medium">Name</th>
+                  <th className="pb-2 pr-4 font-medium">Harness</th>
+                  <th className="pb-2 pr-4 font-medium">Provider</th>
+                  <th className="pb-2 pr-4 font-medium">Model</th>
+                  <th className="pb-2 font-medium">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sources.map((s) => (
+                  <tr key={s.id} className="border-b border-border/50">
+                    <td className="py-2 pr-4">{s.name}</td>
+                    <td className="py-2 pr-4">
+                      <Badge variant="secondary">{HARNESSES.find((h) => h.value === s.harness)?.label ?? s.harness}</Badge>
+                    </td>
+                    <td className="py-2 pr-4">{AGENT_PROVIDERS.find((p) => p.value === s.provider)?.label ?? s.provider}</td>
+                    <td className="py-2 pr-4 font-mono text-xs">
+                      {s.model ?? 'default'}
+                      {s.base_url && <span className="text-muted-foreground"> at {s.base_url}</span>}
+                    </td>
+                    <td className="py-2">
+                      <div className="flex gap-1">
+                        <Button variant="ghost" size="sm" onClick={() => open(s)} aria-label={`Edit ${s.name}`}>
+                          <Pencil className="size-4" />
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => setDeleteId(s.id)} aria-label={`Delete ${s.name}`}>
+                          <Trash2 className="size-4" />
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <Dialog open={editing !== null} onOpenChange={(o) => { if (!o) setEditing(null); }}>
+          <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>{editing === 'new' ? 'Add Agent Source' : 'Edit Agent Source'}</DialogTitle>
+              <DialogDescription>
+                maki and omp run on an OpenAI-compatible endpoint; Claude Code on Anthropic or OpenRouter.
+              </DialogDescription>
+            </DialogHeader>
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="agent-source-name">Name</Label>
+                <Input
+                  id="agent-source-name"
+                  placeholder="Lambda Qwen · maki"
+                  value={form.name}
+                  onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="agent-source-harness">Harness</Label>
+                  <select
+                    id="agent-source-harness"
+                    className={SELECT_CLASS}
+                    value={form.harness}
+                    onChange={(e) => {
+                      const harness = e.target.value as AgentRuntime;
+                      setForm((f) => ({
+                        ...f,
+                        harness,
+                        provider: harness === 'claude' ? (f.provider === 'openai-compatible' ? 'anthropic' : f.provider) : 'openai-compatible',
+                      }));
+                    }}
+                  >
+                    {HARNESSES.map((h) => (
+                      <option key={h.value} value={h.value}>{h.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="agent-source-provider">Provider</Label>
+                  <select
+                    id="agent-source-provider"
+                    className={SELECT_CLASS}
+                    value={form.provider}
+                    onChange={(e) => setForm((f) => ({ ...f, provider: e.target.value }))}
+                  >
+                    {AGENT_PROVIDERS.filter((p) => (form.harness === 'claude') === (p.value !== 'openai-compatible')).map((p) => (
+                      <option key={p.value} value={p.value}>{p.label}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              {openai && (
+                <div className="space-y-2">
+                  <Label htmlFor="agent-source-base-url">Base URL</Label>
+                  <Input
+                    id="agent-source-base-url"
+                    placeholder="https://llm.example.com/v1"
+                    value={form.base_url}
+                    onChange={(e) => setForm((f) => ({ ...f, base_url: e.target.value }))}
+                  />
+                </div>
+              )}
+              {form.provider !== 'anthropic-oauth' && (
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <Label htmlFor="agent-source-model">Model{openai ? '' : ' (optional)'}</Label>
+                    <Input
+                      id="agent-source-model"
+                      placeholder={openai ? 'qwen4-35b-a3b' : 'default'}
+                      value={form.model}
+                      onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
+                    />
+                  </div>
+                  {openai && (
+                    <div className="space-y-2">
+                      <Label htmlFor="agent-source-context">Context window</Label>
+                      <Input
+                        id="agent-source-context"
+                        inputMode="numeric"
+                        placeholder="128000"
+                        value={form.context_window}
+                        onChange={(e) => setForm((f) => ({ ...f, context_window: e.target.value }))}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="space-y-2">
+                <Label htmlFor="agent-source-key">
+                  API key{editing !== 'new' && ' (leave blank to keep the stored one)'}
+                </Label>
+                <Input
+                  id="agent-source-key"
+                  type="password"
+                  autoComplete="off"
+                  value={form.api_key}
+                  onChange={(e) => setForm((f) => ({ ...f, api_key: e.target.value }))}
+                />
+              </div>
+              {(formError || saveMutation.isError) && (
+                <p className="text-destructive text-sm">{formError ?? (saveMutation.error as Error).message}</p>
+              )}
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={() => setEditing(null)}>
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={saveMutation.isPending}>
+                  {saveMutation.isPending ? 'Saving...' : 'Save'}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={deleteId !== null} onOpenChange={(o) => { if (!o) setDeleteId(null); }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Delete Agent Source</DialogTitle>
+              <DialogDescription>
+                Intake sources that use it go back to Claude Code on the global key. Tasks that ran
+                with it can't take follow-ups afterwards.
+              </DialogDescription>
+            </DialogHeader>
+            {deleteMutation.isError && (
+              <p className="text-destructive text-sm">{(deleteMutation.error as Error).message}</p>
+            )}
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setDeleteId(null)}>Cancel</Button>
+              <Button
+                variant="destructive"
+                onClick={() => deleteId !== null && deleteMutation.mutate(deleteId)}
+                disabled={deleteMutation.isPending}
+              >
+                {deleteMutation.isPending ? 'Deleting...' : 'Delete'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </CardContent>
+    </Card>
+  );
+}
+
 interface IntakeFormState {
   name: string;
   provider: string;
@@ -1336,6 +1679,8 @@ interface IntakeFormState {
   poll_interval_secs: number;
   max_concurrent_tasks: number;
   auto_launch: boolean;
+  /** An agent source id, or '' for the global key with Claude Code */
+  agent_source_id: string;
   prompt_template: string;
   slack_channel_id: string;
   slack_bot_token: string;
@@ -1361,6 +1706,7 @@ const INITIAL_INTAKE_FORM: IntakeFormState = {
   poll_interval_secs: 300,
   max_concurrent_tasks: 3,
   auto_launch: false,
+  agent_source_id: '',
   prompt_template: DEFAULT_PROMPT_TEMPLATE,
   slack_channel_id: '',
   slack_bot_token: '',
@@ -1386,6 +1732,7 @@ function IntakeSourceDialog({
   mutation: { isPending: boolean; isError: boolean; error: Error | null };
 }) {
   const isCreate = mode === 'create';
+  const { data: agentSources } = useQuery({ queryKey: ['agent-sources'], queryFn: listAgentSources, enabled: open });
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
@@ -1511,6 +1858,23 @@ function IntakeSourceDialog({
               onChange={(e) => setForm((s) => ({ ...s, max_concurrent_tasks: Number(e.target.value) }))}
             />
           </div>
+          <div className="space-y-2">
+            <Label htmlFor="intake-agent-source">Agent source</Label>
+            <select
+              id="intake-agent-source"
+              className={SELECT_CLASS}
+              value={form.agent_source_id}
+              onChange={(e) => setForm((s) => ({ ...s, agent_source_id: e.target.value }))}
+            >
+              <option value="">Default: Claude Code on the global key</option>
+              {agentSources?.map((a) => (
+                <option key={a.id} value={String(a.id)}>{a.name}</option>
+              ))}
+            </select>
+            <p className="text-xs text-muted-foreground">
+              The harness and model every task from this source runs with.
+            </p>
+          </div>
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <input
@@ -1624,6 +1988,8 @@ function IntakeSourceDialog({
 
 function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof useQueryClient> }) {
   const { data: me } = useQuery({ queryKey: ['me'], queryFn: getMe });
+  const { data: agentSources } = useQuery({ queryKey: ['agent-sources'], queryFn: listAgentSources });
+  const agentSourceNames = agentSources && new Map(agentSources.map((a) => [a.id, a.name]));
   const [showAdd, setShowAdd] = useState(false);
   const [editSource, setEditSource] = useState<IntakeSource | null>(null);
   const [editForm, setEditForm] = useState<IntakeFormState>({ ...INITIAL_INTAKE_FORM });
@@ -1682,6 +2048,7 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       poll_interval_secs: s.poll_interval_secs,
       max_concurrent_tasks: s.max_concurrent_tasks,
       auto_launch: s.auto_launch,
+      agent_source_id: s.agent_source_id === null ? '' : String(s.agent_source_id),
       prompt_template: s.prompt_template ?? DEFAULT_PROMPT_TEMPLATE,
       slack_channel_id: s.slack_channel_id ?? '',
       slack_bot_token: '',
@@ -1703,6 +2070,8 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       poll_interval_secs: editForm.poll_interval_secs,
       max_concurrent_tasks: editForm.max_concurrent_tasks,
       auto_launch: editForm.auto_launch,
+      // 0 goes back to the global key with Claude Code
+      agent_source_id: editForm.agent_source_id ? Number(editForm.agent_source_id) : 0,
       slack_channel_id: editForm.slack_channel_id.trim(),
       slack_bot_token: editForm.slack_bot_token.trim() || undefined,
     };
@@ -1723,6 +2092,7 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       poll_interval_secs: newSource.poll_interval_secs,
       max_concurrent_tasks: newSource.max_concurrent_tasks,
       auto_launch: newSource.auto_launch,
+      agent_source_id: newSource.agent_source_id ? Number(newSource.agent_source_id) : undefined,
       slack_channel_id: newSource.slack_channel_id.trim() || undefined,
       slack_bot_token: newSource.slack_bot_token.trim() || undefined,
     });
@@ -1770,6 +2140,11 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
                         <Badge variant="secondary">{s.provider}</Badge>
                         {s.auto_launch && (
                           <Badge variant="outline" title="New issues start without being moved to Pending">Auto</Badge>
+                        )}
+                        {s.agent_source_id !== null && (
+                          <Badge variant="outline" title="Tasks run with this agent source">
+                            {agentSourceNames?.get(s.agent_source_id) ?? `agent source ${s.agent_source_id}`}
+                          </Badge>
                         )}
                         {s.slack_channel_id && s.has_slack_token && (
                           <Badge variant="outline" title={`Posts to Slack channel ${s.slack_channel_id}`}>Slack</Badge>
