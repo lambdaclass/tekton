@@ -49,7 +49,7 @@ test.describe('Admin - Intake Sources section', () => {
     const section = page.locator('[class*="card"]').filter({ hasText: 'Intake Sources' });
 
     // Click the eye icon (View Issues) for the first source
-    await section.getByTitle('View Issues').first().click();
+    await section.locator('tr').filter({ hasText: SOURCES.github.name }).getByTitle('View Issues').click();
 
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
@@ -64,7 +64,7 @@ test.describe('Admin - Intake Sources section', () => {
     const section = page.locator('[class*="card"]').filter({ hasText: 'Intake Sources' });
 
     // Click the scroll icon (View Logs) for the first source
-    await section.getByTitle('View Logs').first().click();
+    await section.locator('tr').filter({ hasText: SOURCES.github.name }).getByTitle('View Logs').click();
 
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
@@ -96,7 +96,7 @@ test.describe('Admin - Intake Sources section', () => {
     const section = page.locator('[class*="card"]').filter({ hasText: 'Intake Sources' });
 
     // Click the beaker icon (Test Poll) for the first source
-    await section.getByTitle('Test Poll').first().click();
+    await section.locator('tr').filter({ hasText: SOURCES.github.name }).getByTitle('Test Poll').click();
 
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
@@ -113,7 +113,7 @@ test.describe('Admin - Intake Sources section', () => {
     await page.goto('/admin');
 
     const section = page.locator('[class*="card"]').filter({ hasText: 'Intake Sources' });
-    await section.getByTitle('View Issues').first().click();
+    await section.locator('tr').filter({ hasText: SOURCES.github.name }).getByTitle('View Issues').click();
 
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
@@ -126,7 +126,7 @@ test.describe('Admin - Intake Sources section', () => {
     await page.goto('/admin');
 
     const section = page.locator('[class*="card"]').filter({ hasText: 'Intake Sources' });
-    await section.getByTitle('View Logs').first().click();
+    await section.locator('tr').filter({ hasText: SOURCES.github.name }).getByTitle('View Logs').click();
 
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
@@ -155,7 +155,7 @@ test.describe('Admin - Intake Sources section', () => {
     await page.goto('/admin');
 
     const section = page.locator('[class*="card"]').filter({ hasText: 'Intake Sources' });
-    await section.getByTitle('View Logs').first().click();
+    await section.locator('tr').filter({ hasText: SOURCES.github.name }).getByTitle('View Logs').click();
 
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();

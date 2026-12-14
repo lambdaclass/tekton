@@ -5,6 +5,14 @@ import { test, expect } from './fixtures';
 test.describe('Admin - Agent Sources', () => {
   test('create, use from an intake source and the task form, then delete', async ({ adminPage: page }) => {
     const name = `Qwen maki ${Date.now()}`;
+    // An intake source of its own: editing a seeded one would reorder the seeded rows that
+    // admin-intake.spec.ts reads
+    const intakeName = `Agent source intake ${Date.now()}`;
+    const created = await page.request.post('/api/admin/intake/sources', {
+      data: { name: intakeName, provider: 'github', target_repo: 'e2eorg/agentsrc', run_as_user: 'testadmin' },
+    });
+    expect(created.ok()).toBeTruthy();
+    const intakeId = (await created.json()).id;
     await page.goto('/admin');
 
     const section = page.getByTestId('agent-sources');
@@ -34,13 +42,13 @@ test.describe('Admin - Agent Sources', () => {
     await expect(section.getByText('sk-test-not-a-real-key')).toHaveCount(0);
 
     // An intake source picks it
-    const intake = page.locator('[class*="card"]').filter({ hasText: 'Intake Sources' });
-    await intake.getByTitle('Edit').first().click();
+    const intakeRow = page.locator('tr').filter({ hasText: intakeName });
+    await intakeRow.getByTitle('Edit').click();
     dialog = page.getByRole('dialog');
     await dialog.getByLabel('Agent source').selectOption({ label: name });
     await dialog.getByRole('button', { name: /Save|Update/ }).click();
     await expect(dialog).toBeHidden();
-    await expect(page.getByTitle('Tasks run with this agent source').filter({ hasText: name })).toBeVisible();
+    await expect(intakeRow.getByTitle('Tasks run with this agent source').filter({ hasText: name })).toBeVisible();
 
     // Create Task offers it
     await page.goto('/tasks');
@@ -52,7 +60,11 @@ test.describe('Admin - Agent Sources', () => {
     await section.locator('tr').filter({ hasText: name }).getByRole('button', { name: `Delete ${name}` }).click();
     await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
     await expect(section.getByText(name)).toHaveCount(0);
-    await expect(page.getByTitle('Tasks run with this agent source').filter({ hasText: name })).toHaveCount(0);
+    await expect(intakeRow).toBeVisible();
+    await expect(intakeRow.getByTitle('Tasks run with this agent source')).toHaveCount(0);
+
+    const removed = await page.request.delete(`/api/admin/intake/sources/${intakeId}`);
+    expect(removed.ok()).toBeTruthy();
   });
 
   test('a harness that cannot use the provider is refused', async ({ adminPage: page }) => {
