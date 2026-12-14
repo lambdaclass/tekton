@@ -334,16 +334,6 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
-    // OpenAI-compatible providers (settings.rs)
-    for col_sql in &[
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_base_url TEXT",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_context_window INTEGER",
-        "ALTER TABLE global_ai_config ADD COLUMN IF NOT EXISTS ai_base_url TEXT",
-        "ALTER TABLE global_ai_config ADD COLUMN IF NOT EXISTS ai_context_window INTEGER",
-    ] {
-        let _ = sqlx::query(col_sql).execute(pool).await;
-    }
-
     // Create budgets table
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS budgets (
@@ -369,9 +359,31 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS requested_by TEXT",
         // The agent CLI the task runs on (runtime.rs)
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_runtime TEXT NOT NULL DEFAULT 'claude'",
+        // The agent source it runs with, if any (agent_sources.rs). No foreign key: a task
+        // whose source was deleted says so instead of quietly running on the default.
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_source_id BIGINT",
     ] {
         let _ = sqlx::query(col_sql).execute(pool).await;
     }
+
+    // Agent sources: a harness plus the endpoint, model and key it runs on (agent_sources.rs)
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS agent_sources (
+            id BIGSERIAL PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            harness TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            base_url TEXT,
+            model TEXT,
+            context_window INTEGER,
+            api_key_encrypted TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+    )
+    .execute(pool)
+    .await?;
 
     // Create intake_sources table
     sqlx::query(
@@ -455,6 +467,9 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         "ALTER TABLE intake_issues ADD COLUMN IF NOT EXISTS promoted_by TEXT",
         // New issues go straight to pending instead of waiting in the backlog
         "ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS auto_launch BOOLEAN NOT NULL DEFAULT false",
+        // The agent source its tasks run with; NULL is the global key with Claude Code
+        "ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS agent_source_id BIGINT \
+         REFERENCES agent_sources(id) ON DELETE SET NULL",
     ] {
         sqlx::query(col_sql).execute(pool).await?;
     }

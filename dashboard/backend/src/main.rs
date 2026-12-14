@@ -1,3 +1,4 @@
+mod agent_sources;
 mod audit;
 mod auth;
 mod config;
@@ -154,6 +155,10 @@ async fn main() -> anyhow::Result<()> {
             put(preview_settings::put_preview_settings),
         )
         // Admin: Intake Sources
+        .route("/admin/agent-sources", get(agent_sources::list))
+        .route("/admin/agent-sources", post(agent_sources::create))
+        .route("/admin/agent-sources/{id}", put(agent_sources::update))
+        .route("/admin/agent-sources/{id}", delete(agent_sources::delete))
         .route("/admin/intake/sources", get(intake_admin::list_sources))
         .route("/admin/intake/sources", post(intake_admin::create_source))
         .route(
@@ -209,6 +214,7 @@ async fn main() -> anyhow::Result<()> {
         // Admin: Audit Log
         .route("/admin/audit-log", get(audit::list_audit_log))
         // Settings
+        .route("/agent-sources", get(agent_sources::list_choices))
         .route("/settings/ai", get(settings::get_ai_settings))
         .route("/settings/ai", put(settings::put_ai_settings))
         .route("/settings/ai", delete(settings::delete_ai_settings))

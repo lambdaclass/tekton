@@ -277,7 +277,7 @@ async fn process_pending_issues(
     let pending_issues: Vec<PendingIssueRow> = sqlx::query_as(
         "SELECT i.id, i.source_id, i.prompt, i.promoted_by, \
          s.provider, s.target_repo, s.target_base_branch, s.run_as_user, \
-         s.max_concurrent_tasks, s.name as source_name \
+         s.max_concurrent_tasks, s.name as source_name, s.agent_source_id \
          FROM intake_issues i \
          JOIN intake_sources s ON s.id = i.source_id \
          WHERE i.status = 'pending' AND s.enabled = true \
@@ -352,6 +352,7 @@ async fn process_pending_issues(
                 requested_by: issue.promoted_by.clone(),
                 source_type: Some(source_type),
                 intake_issue_id: Some(issue.id),
+                agent_source_id: issue.agent_source_id,
             },
         )
         .await
@@ -406,6 +407,7 @@ struct PendingIssueRow {
     run_as_user: String,
     max_concurrent_tasks: i32,
     source_name: String,
+    agent_source_id: Option<i64>,
 }
 
 // ── Polling: fetch external issues → backlog ──

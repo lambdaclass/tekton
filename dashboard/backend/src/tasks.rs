@@ -356,7 +356,7 @@ pub async fn list_tasks(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks {where_clause} ORDER BY created_at DESC LIMIT ${bind_idx} OFFSET ${next_idx}",
         bind_idx = bind_idx,
         next_idx = bind_idx + 1,
@@ -396,7 +396,7 @@ pub async fn get_task(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -433,7 +433,7 @@ pub async fn get_subtasks(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE parent_task_id = $1 ORDER BY created_at ASC"
     )
     .bind(&id)
@@ -451,6 +451,8 @@ pub(crate) struct SpawnTaskParams {
     pub requested_by: Option<String>,
     pub source_type: Option<String>,
     pub intake_issue_id: Option<i64>,
+    /// The agent source the task runs with (agent_sources.rs)
+    pub agent_source_id: Option<i64>,
 }
 
 /// Internal task spawning for both HTTP handler and intake daemon.
@@ -469,7 +471,12 @@ pub(crate) async fn spawn_task_internal(
         requested_by,
         source_type,
         intake_issue_id,
+        agent_source_id,
     } = params;
+    let runtime = match agent_source_id {
+        Some(source) => crate::agent_sources::harness(&db, source).await?,
+        None => AgentRuntime::Claude,
+    };
     // Before the insert, so a missing user doesn't leave the task stuck in pending.
     let git_id = get_git_identity(&db, &created_by).await?;
 
@@ -477,8 +484,8 @@ pub(crate) async fn spawn_task_internal(
     let short_id = id[..6].to_string();
 
     sqlx::query(
-        "INSERT INTO tasks (id, prompt, repo, base_branch, status, created_by, source_type, intake_issue_id, requested_by) \
-         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)",
+        "INSERT INTO tasks (id, prompt, repo, base_branch, status, created_by, source_type, intake_issue_id, requested_by, agent_runtime, agent_source_id) \
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9, $10)",
     )
     .bind(&id)
     .bind(&prompt)
@@ -488,6 +495,8 @@ pub(crate) async fn spawn_task_internal(
     .bind(&source_type)
     .bind(intake_issue_id)
     .bind(&requested_by)
+    .bind(runtime.as_str())
+    .bind(agent_source_id)
     .execute(&db)
     .await?;
 
@@ -510,7 +519,7 @@ pub(crate) async fn spawn_task_internal(
          TO_CHAR(updated_at, 'YYYY-MM-DD HH24:MI:SS') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -615,28 +624,10 @@ pub async fn create_task(
         }
     }
 
-    let runtime = match req.agent_runtime.as_deref() {
-        None | Some("") => AgentRuntime::Claude,
-        Some(name) => AgentRuntime::parse(name)
-            .ok_or_else(|| AppError::BadRequest(format!("Unknown agent '{name}'")))?,
+    let runtime = match req.agent_source_id {
+        Some(source) => crate::agent_sources::harness(&state.db, source).await?,
+        None => AgentRuntime::Claude,
     };
-    // Refuse a runtime the creator's AI provider can't serve before the task exists. A
-    // missing config is left to the pipeline, which explains it.
-    let ai = match settings::get_user_ai_config(
-        &state.db,
-        &state.config.secrets_encryption_key,
-        &user.0.sub,
-    )
-    .await?
-    {
-        Some(cfg) => Some(cfg),
-        None => {
-            settings::get_global_ai_config(&state.db, &state.config.secrets_encryption_key).await?
-        }
-    };
-    if let Some(ai) = &ai {
-        runtime::check_config(runtime, ai)?;
-    }
 
     let id = Uuid::new_v4().to_string();
     let short_id = &id[..6];
@@ -653,8 +644,8 @@ pub async fn create_task(
         .map(|v| serde_json::to_string(v).unwrap());
 
     sqlx::query(
-        "INSERT INTO tasks (id, prompt, repo, base_branch, status, parent_task_id, created_by, image_url, agent_runtime) \
-         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)",
+        "INSERT INTO tasks (id, prompt, repo, base_branch, status, parent_task_id, created_by, image_url, agent_runtime, agent_source_id) \
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(&req.prompt)
@@ -664,6 +655,7 @@ pub async fn create_task(
     .bind(&created_by)
     .bind(&image_url_json)
     .bind(runtime.as_str())
+    .bind(req.agent_source_id)
     .execute(&state.db)
     .await?;
 
@@ -676,7 +668,7 @@ pub async fn create_task(
         "task.created",
         &created_by,
         Some(&id),
-        serde_json::json!({ "repo": &req.repo, "created_by": &created_by, "agent_runtime": runtime.as_str() }),
+        serde_json::json!({ "repo": &req.repo, "created_by": &created_by, "agent_runtime": runtime.as_str(), "agent_source_id": req.agent_source_id }),
         None,
     )
     .await;
@@ -688,7 +680,7 @@ pub async fn create_task(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -785,11 +777,8 @@ async fn run_task_pipeline(
         base_branch,
         ..
     } = ctx;
-    let runtime = task_runtime(db, task_id).await?;
-    runtime::check_config(
-        runtime,
-        &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by).await?,
-    )?;
+    let (runtime, ai) = task_agent(db, &config.secrets_encryption_key, task_id, created_by).await?;
+    runtime::check_config(runtime, &ai)?;
     // Generate a short name for the task using Claude
     let task_name = match generate_task_name(
         db,
@@ -1020,7 +1009,7 @@ async fn run_task_pipeline(
     );
     let result = match run_claude_streaming(
         runtime,
-        &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by).await?,
+        &ai,
         &agent_name,
         &effective_prompt,
         tx.clone(),
@@ -1169,14 +1158,25 @@ async fn task_ai_config(
         })
 }
 
-/// The agent CLI a task runs on.
-async fn task_runtime(db: &PgPool, task_id: &str) -> Result<AgentRuntime, AppError> {
-    let name: String = sqlx::query_scalar("SELECT agent_runtime FROM tasks WHERE id = $1")
+/// The harness a task runs and the credentials it runs on: its agent source's, or Claude
+/// Code on [`task_ai_config`].
+async fn task_agent(
+    db: &PgPool,
+    encryption_key: &str,
+    task_id: &str,
+    created_by: &str,
+) -> Result<(AgentRuntime, settings::UserAiConfig), AppError> {
+    let source: Option<i64> = sqlx::query_scalar("SELECT agent_source_id FROM tasks WHERE id = $1")
         .bind(task_id)
         .fetch_one(db)
         .await?;
-    AgentRuntime::parse(&name)
-        .ok_or_else(|| AppError::Internal(format!("Task has an unknown agent '{name}'")))
+    match source {
+        Some(id) => crate::agent_sources::load(db, encryption_key, id).await,
+        None => Ok((
+            AgentRuntime::Claude,
+            task_ai_config(db, encryption_key, task_id, created_by).await?,
+        )),
+    }
 }
 
 /// The `KEY=value` assignments that give the Claude CLI `cfg`'s credentials. The model
@@ -1225,7 +1225,7 @@ async fn generate_task_name(
     created_by: &str,
     prompt: &str,
 ) -> Result<String, AppError> {
-    let cfg = task_ai_config(db, encryption_key, task_id, created_by).await?;
+    let (_, cfg) = task_agent(db, encryption_key, task_id, created_by).await?;
 
     let naming_prompt = format!(
         "Generate a very short name (3-5 words, no quotes, no punctuation) that summarizes this coding task. \
@@ -1810,10 +1810,11 @@ async fn follow_up_loop(
         update_task_status(db, task_id, "running_claude", None).await?;
         let _ = tx.send("[FOLLOWUP] Running Claude with follow-up...".to_string());
 
-        let runtime = task_runtime(db, task_id).await?;
+        let (runtime, ai) =
+            task_agent(db, &config.secrets_encryption_key, task_id, created_by).await?;
         let result = match run_claude_continue(
             runtime,
-            &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by).await?,
+            &ai,
             agent_name,
             &combined_prompt,
             tx.clone(),
@@ -1839,8 +1840,7 @@ async fn follow_up_loop(
                 );
                 run_claude_streaming(
                     runtime,
-                    &task_ai_config(db, &config.secrets_encryption_key, task_id, created_by)
-                        .await?,
+                    &ai,
                     agent_name,
                     &context_prompt,
                     tx.clone(),
@@ -2942,7 +2942,7 @@ pub async fn reopen_task(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -3040,7 +3040,7 @@ pub async fn reopen_task(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -3070,7 +3070,7 @@ pub async fn get_task_diff(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1",
     )
     .bind(&id)
@@ -3122,7 +3122,7 @@ pub async fn update_task_name(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -3154,7 +3154,7 @@ pub async fn update_task_name(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)
@@ -3435,7 +3435,7 @@ pub async fn recover_interrupted_tasks(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE status NOT IN ('completed', 'failed')",
     )
     .fetch_all(&db)
@@ -3755,7 +3755,7 @@ async fn generate_pr_body(
     );
 
     // 4. Call Claude to generate the description
-    let cfg = task_ai_config(db, encryption_key, &task.id, created_by).await?;
+    let (_, cfg) = task_agent(db, encryption_key, &task.id, created_by).await?;
     if cfg.provider == settings::OPENAI_COMPATIBLE {
         return runtime::complete_once(&cfg, &context).await;
     }
@@ -3835,7 +3835,7 @@ async fn fetch_task(db: &PgPool, id: &str) -> Result<Option<Task>, AppError> {
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(id)
@@ -4173,7 +4173,7 @@ pub async fn link_pr(
          TO_CHAR(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at, \
          parent_task_id, created_by, screenshot_url, image_url, \
          total_input_tokens, total_output_tokens, total_cost_usd, name, pr_url, pr_number, compute_seconds, \
-         intake_issue_id, source_type, agent_runtime \
+         intake_issue_id, source_type, agent_runtime, agent_source_id \
          FROM tasks WHERE id = $1"
     )
     .bind(&id)

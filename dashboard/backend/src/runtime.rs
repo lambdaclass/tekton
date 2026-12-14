@@ -1,5 +1,6 @@
 //! The agent CLIs a task can run on. Claude Code is the default; maki and omp run on an
-//! OpenAI-compatible endpoint (a self-hosted model such as Lambda's Qwen server).
+//! OpenAI-compatible endpoint (a self-hosted model such as Lambda's Qwen server), through an
+//! agent source (agent_sources.rs).
 //!
 //! The rest of the pipeline reads Claude Code's `stream-json` events. maki writes the same
 //! events; omp's are translated by [`OmpAdapter`].
@@ -58,12 +59,12 @@ pub fn check_config(runtime: AgentRuntime, ai: &UserAiConfig) -> Result<(), AppE
     let openai = ai.provider == OPENAI_COMPATIBLE;
     match runtime {
         AgentRuntime::Claude if openai => Err(AppError::BadRequest(
-            "Claude Code can't run on an OpenAI-compatible provider. Choose maki or omp as the \
-             agent, or switch Settings → AI Provider to Anthropic or OpenRouter."
+            "Claude Code can't run on an OpenAI-compatible provider: use maki or omp as the \
+             harness, or Anthropic or OpenRouter as the provider."
                 .into(),
         )),
         AgentRuntime::Maki | AgentRuntime::Omp if !openai => Err(AppError::BadRequest(format!(
-            "{} runs only on an OpenAI-compatible provider. Set one up in Settings → AI Provider.",
+            "{} runs only on an OpenAI-compatible provider.",
             runtime.label()
         ))),
         AgentRuntime::Maki | AgentRuntime::Omp if ai.base_url.is_none() || ai.model.is_none() => {
