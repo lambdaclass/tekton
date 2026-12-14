@@ -8,7 +8,7 @@ test.describe('Admin - Agent Sources', () => {
     await page.goto('/admin');
 
     const section = page.getByTestId('agent-sources');
-    await expect(section.getByText('Agent Sources')).toBeVisible();
+    await expect(section.getByText('Agent Sources', { exact: true })).toBeVisible();
     await section.getByRole('button', { name: /Add Agent Source/ }).click();
 
     let dialog = page.getByRole('dialog');
@@ -40,7 +40,7 @@ test.describe('Admin - Agent Sources', () => {
     await dialog.getByLabel('Agent source').selectOption({ label: name });
     await dialog.getByRole('button', { name: /Save|Update/ }).click();
     await expect(dialog).toBeHidden();
-    await expect(intake.getByText(name)).toBeVisible();
+    await expect(page.getByTitle('Tasks run with this agent source').filter({ hasText: name })).toBeVisible();
 
     // Create Task offers it
     await page.goto('/tasks');
@@ -52,7 +52,7 @@ test.describe('Admin - Agent Sources', () => {
     await section.locator('tr').filter({ hasText: name }).getByRole('button', { name: `Delete ${name}` }).click();
     await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
     await expect(section.getByText(name)).toHaveCount(0);
-    await expect(intake.getByText(name)).toHaveCount(0);
+    await expect(page.getByTitle('Tasks run with this agent source').filter({ hasText: name })).toHaveCount(0);
   });
 
   test('a harness that cannot use the provider is refused', async ({ adminPage: page }) => {
