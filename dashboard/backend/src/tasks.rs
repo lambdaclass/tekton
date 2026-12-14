@@ -1402,7 +1402,14 @@ async fn run_agent(
         AgentRuntime::Omp => shell::StreamFormat::Omp,
         AgentRuntime::Claude | AgentRuntime::Maki => shell::StreamFormat::Claude,
     };
-    shell::agent_exec_claude_streaming(agent_name, &cmd, format, tx).await
+    shell::agent_exec_claude_streaming(
+        agent_name,
+        &cmd,
+        format,
+        runtime::stdin_secret(runtime, ai),
+        tx,
+    )
+    .await
 }
 
 /// Save Claude's text response as a chat message so it appears in the UI.

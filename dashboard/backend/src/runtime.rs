@@ -44,6 +44,8 @@ impl AgentRuntime {
 /// The env var the maki and omp config files read the key from, so the key itself is never
 /// written to a file in the container.
 pub const KEY_VAR: &str = "TEKTON_LLM_API_KEY";
+/// Reads the key [`stdin_secret`] sends into [`KEY_VAR`].
+const READ_KEY: &str = "IFS= read -r TEKTON_LLM_API_KEY && export TEKTON_LLM_API_KEY";
 /// Keeps omp from sending tool-issue reports or OpenTelemetry data anywhere.
 const OMP_ENV: &str = "PI_AUTO_QA=0 OTEL_SDK_DISABLED=true";
 /// The provider slug in the maki and omp config files: models are `tekton/<model>`.
@@ -164,23 +166,30 @@ pub fn agent_command(
         AgentRuntime::Maki => {
             let cont = if resume { "--continue " } else { "" };
             format!(
-                "{prelude} export {KEY_VAR}={key} && cd /home/agent/repo && maki --print --yolo \
+                "{prelude} {READ_KEY} && cd /home/agent/repo && maki --print --yolo \
                  --output-format stream-json --verbose --model {model} \
-                 --append-system-prompt {sys} {cont}{prompt}",
-                key = shq(&ai.api_key),
+                 --append-system-prompt {sys} {cont}{prompt} < /dev/null",
                 model = shq(&model_spec(ai.model.as_deref().unwrap_or_default())),
             )
         }
         AgentRuntime::Omp => {
             let cont = if resume { "--continue " } else { "" };
             format!(
-                "{prelude} export {KEY_VAR}={key} {OMP_ENV} && cd /home/agent/repo && omp -p --mode json \
-                 --yolo --model {model} --thinking medium \
-                 --append-system-prompt {sys} {cont}{prompt}",
-                key = shq(&ai.api_key),
+                "{prelude} {READ_KEY} && export {OMP_ENV} && cd /home/agent/repo && omp -p \
+                 --mode json --yolo --model {model} --thinking medium \
+                 --append-system-prompt {sys} {cont}{prompt} < /dev/null",
                 model = shq(&model_spec(ai.model.as_deref().unwrap_or_default())),
             )
         }
+    }
+}
+
+/// What [`agent_command`]'s command reads on its stdin: maki's and omp's key, sent that way
+/// so it never shows on a command line (`ps` on the host or in the container).
+pub fn stdin_secret(runtime: AgentRuntime, ai: &UserAiConfig) -> Option<String> {
+    match runtime {
+        AgentRuntime::Claude => None,
+        AgentRuntime::Maki | AgentRuntime::Omp => Some(ai.api_key.clone()),
     }
 }
 
@@ -401,15 +410,21 @@ mod tests {
     }
 
     #[test]
-    fn commands_quote_the_key_and_prompt() {
+    fn commands_read_the_key_from_stdin_and_quote_the_prompt() {
         let cfg = openai("qwen4-35b-a3b");
-        let maki = agent_command(AgentRuntime::Maki, &cfg, "", "", "sys", "it's", false);
-        assert!(maki.contains("export TEKTON_LLM_API_KEY='k'\\''ey'"));
-        assert!(maki.contains("--model 'tekton/qwen4-35b-a3b'"));
-        assert!(maki.ends_with("--append-system-prompt 'sys' 'it'\\''s'"));
+        for runtime in [AgentRuntime::Maki, AgentRuntime::Omp] {
+            let cmd = agent_command(runtime, &cfg, "", "", "sys", "it's", false);
+            assert!(!cmd.contains("k'ey") && !cmd.contains("k'\\''ey"), "{cmd}");
+            assert!(cmd.contains(READ_KEY), "{cmd}");
+            assert!(cmd.contains("--model 'tekton/qwen4-35b-a3b'"), "{cmd}");
+            // The CLI doesn't inherit the stdin the key came on
+            assert!(cmd.ends_with("'it'\\''s' < /dev/null"), "{cmd}");
+            assert_eq!(stdin_secret(runtime, &cfg).as_deref(), Some("k'ey"));
+        }
         let omp = agent_command(AgentRuntime::Omp, &cfg, "", "", "sys", "p", true);
         assert!(omp.contains("omp -p --mode json --yolo --model 'tekton/qwen4-35b-a3b'"));
-        assert!(omp.ends_with("--continue 'p'"));
+        assert!(omp.ends_with("--continue 'p' < /dev/null"));
+        assert_eq!(stdin_secret(AgentRuntime::Claude, &cfg), None);
     }
 
     #[test]

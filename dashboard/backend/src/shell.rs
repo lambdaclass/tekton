@@ -1,7 +1,7 @@
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 
@@ -486,6 +486,7 @@ pub async fn agent_exec_claude_streaming(
     name: &str,
     cmd_line: &str,
     format: StreamFormat,
+    stdin_secret: Option<String>,
     tx: broadcast::Sender<String>,
 ) -> Result<ClaudeStreamResult, AppError> {
     let ip = agent_ip(name)?;
@@ -500,12 +501,24 @@ pub async fn agent_exec_claude_streaming(
             &format!("agent@{ip}"),
             cmd_line,
         ])
+        .stdin(if stdin_secret.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
             AppError::Internal(format!("Failed to spawn ssh for Claude streaming: {e}"))
         })?;
+    // One line, then EOF: the command reads it with `read`.
+    if let (Some(secret), Some(mut stdin)) = (stdin_secret, child.stdin.take()) {
+        stdin
+            .write_all(format!("{secret}\n").as_bytes())
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed to send the agent its key: {e}")))?;
+    }
 
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
