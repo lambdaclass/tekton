@@ -1537,7 +1537,7 @@ function AgentSourcesSection({ queryClient }: { queryClient: ReturnType<typeof u
                 <Label htmlFor="agent-source-name">Name</Label>
                 <Input
                   id="agent-source-name"
-                  placeholder="Lambda Qwen · maki"
+                  placeholder="Qwen · maki"
                   value={form.name}
                   onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
                 />

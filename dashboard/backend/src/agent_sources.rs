@@ -378,7 +378,7 @@ mod tests {
 
     fn req(harness: &str, provider: &str) -> AgentSourceRequest {
         AgentSourceRequest {
-            name: " Lambda Qwen · maki ".into(),
+            name: " Qwen · maki ".into(),
             harness: harness.into(),
             provider: provider.into(),
             base_url: Some("https://llm.example.com/v1/".into()),
@@ -392,7 +392,7 @@ mod tests {
     fn openai_compatible_sources_keep_their_endpoint() {
         let r = req("maki", OPENAI_COMPATIBLE);
         let c = check_request(&r).unwrap();
-        assert_eq!(c.name, "Lambda Qwen · maki");
+        assert_eq!(c.name, "Qwen · maki");
         assert_eq!(c.harness, AgentRuntime::Maki);
         assert_eq!(c.base_url, Some("https://llm.example.com/v1"));
         assert_eq!(c.model, Some("qwen4-35b-a3b"));

@@ -5,7 +5,7 @@ generated only for the `github_app` unit tests, which sign and verify App JWTs a
 mock GitHub. The key is not, and must never be, registered on a real GitHub App.
 
 `agent-streams/` holds real stdout of the maki and omp agent CLIs (`runtime.rs`), recorded
-on a staging agent container against Lambda's Qwen endpoint for a tiny Python task:
+on a staging agent container against a self-hosted Qwen endpoint for a tiny Python task:
 
 - `maki.jsonl`: `maki --print --output-format stream-json --verbose`, verbatim.
 - `omp.jsonl`: `omp -p --mode json`, cut down to the events `runtime::OmpAdapter` reads

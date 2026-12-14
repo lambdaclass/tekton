@@ -1,5 +1,5 @@
 //! The agent CLIs a task can run on. Claude Code is the default; maki and omp run on an
-//! OpenAI-compatible endpoint (a self-hosted model such as Lambda's Qwen server), through an
+//! OpenAI-compatible endpoint (a self-hosted model, for example), through an
 //! agent source (agent_sources.rs).
 //!
 //! The rest of the pipeline reads Claude Code's `stream-json` events. maki writes the same
