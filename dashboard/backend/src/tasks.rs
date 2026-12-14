@@ -2395,16 +2395,19 @@ async fn push_and_preview(
         .to_string()
     };
 
-    // Build commit message from the task prompt
-    let commit_msg = sqlx::query_scalar::<_, String>("SELECT prompt FROM tasks WHERE id = $1")
-        .bind(task_id)
-        .fetch_one(db)
-        .await
-        .map(|p| {
-            let truncated: String = p.chars().take(72).collect();
-            format!("Claude: {truncated}")
-        })
-        .unwrap_or_else(|_| format!("Claude: {}", &task_id[..6]));
+    // Build commit message from the task prompt, prefixed with the agent that wrote it
+    let commit_msg = sqlx::query_as::<_, (String, String)>(
+        "SELECT prompt, agent_runtime FROM tasks WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_one(db)
+    .await
+    .map(|(p, runtime)| {
+        let label = AgentRuntime::parse(&runtime).map_or("Claude", AgentRuntime::label);
+        let truncated: String = p.chars().take(72).collect();
+        format!("{label}: {truncated}")
+    })
+    .unwrap_or_else(|_| format!("Agent: {}", &task_id[..6]));
 
     // Create verified commit via GitHub GraphQL API
     let (expected, changes, message, trailers) =
