@@ -1,9 +1,9 @@
-//! The agent CLIs a task can run on. Claude Code is the default; maki and omp run on an
+//! The agent CLIs a task can run on. Claude Code is the default; maki, omp and pi run on an
 //! OpenAI-compatible endpoint (a self-hosted model, for example), through an
 //! agent source (agent_sources.rs).
 //!
 //! The rest of the pipeline reads Claude Code's `stream-json` events. maki writes the same
-//! events; omp's are translated by [`OmpAdapter`].
+//! events; those of pi and its fork omp are translated by [`PiAdapter`].
 
 use crate::error::AppError;
 use crate::settings::{UserAiConfig, OPENAI_COMPATIBLE};
@@ -13,11 +13,16 @@ pub enum AgentRuntime {
     Claude,
     Maki,
     Omp,
+    Pi,
 }
 
 impl AgentRuntime {
-    pub const ALL: [AgentRuntime; 3] =
-        [AgentRuntime::Claude, AgentRuntime::Maki, AgentRuntime::Omp];
+    pub const ALL: [AgentRuntime; 4] = [
+        AgentRuntime::Claude,
+        AgentRuntime::Maki,
+        AgentRuntime::Omp,
+        AgentRuntime::Pi,
+    ];
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|r| r.as_str() == s)
@@ -29,6 +34,7 @@ impl AgentRuntime {
             AgentRuntime::Claude => "claude",
             AgentRuntime::Maki => "maki",
             AgentRuntime::Omp => "omp",
+            AgentRuntime::Pi => "pi",
         }
     }
 
@@ -38,18 +44,22 @@ impl AgentRuntime {
             AgentRuntime::Claude => "Claude",
             AgentRuntime::Maki => "maki",
             AgentRuntime::Omp => "omp",
+            AgentRuntime::Pi => "pi",
         }
     }
 }
 
-/// The env var the maki and omp config files read the key from, so the key itself is never
+/// The env var the maki, omp and pi config files read the key from, so the key itself is never
 /// written to a file in the container.
 pub const KEY_VAR: &str = "TEKTON_LLM_API_KEY";
 /// Reads the key [`stdin_secret`] sends into [`KEY_VAR`].
 const READ_KEY: &str = "IFS= read -r TEKTON_LLM_API_KEY && export TEKTON_LLM_API_KEY";
 /// Keeps omp from sending tool-issue reports or OpenTelemetry data anywhere.
 const OMP_ENV: &str = "PI_AUTO_QA=0 OTEL_SDK_DISABLED=true";
-/// The provider slug in the maki and omp config files: models are `tekton/<model>`.
+/// Keeps pi from calling pi.dev or installing packages, and its sessions out of the repo: pi
+/// takes a session directory from the repo's own settings even when it doesn't trust them.
+const PI_ENV: &str = "PI_OFFLINE=1 PI_CODING_AGENT_SESSION_DIR=/home/agent/.pi/agent/sessions";
+/// The provider slug in the maki, omp and pi config files: models are `tekton/<model>`.
 const PROVIDER: &str = "tekton";
 /// Context window assumed when the provider config doesn't give one.
 const DEFAULT_CONTEXT_WINDOW: i32 = 128_000;
@@ -59,15 +69,19 @@ pub fn check_config(runtime: AgentRuntime, ai: &UserAiConfig) -> Result<(), AppE
     let openai = ai.provider == OPENAI_COMPATIBLE;
     match runtime {
         AgentRuntime::Claude if openai => Err(AppError::BadRequest(
-            "Claude Code can't run on an OpenAI-compatible provider: use maki or omp as the \
-             harness, or Anthropic or OpenRouter as the provider."
+            "Claude Code can't run on an OpenAI-compatible provider: use maki, omp or pi as \
+             the harness, or Anthropic or OpenRouter as the provider."
                 .into(),
         )),
-        AgentRuntime::Maki | AgentRuntime::Omp if !openai => Err(AppError::BadRequest(format!(
-            "{} runs only on an OpenAI-compatible provider.",
-            runtime.label()
-        ))),
-        AgentRuntime::Maki | AgentRuntime::Omp if ai.base_url.is_none() || ai.model.is_none() => {
+        AgentRuntime::Maki | AgentRuntime::Omp | AgentRuntime::Pi if !openai => {
+            Err(AppError::BadRequest(format!(
+                "{} runs only on an OpenAI-compatible provider.",
+                runtime.label()
+            )))
+        }
+        AgentRuntime::Maki | AgentRuntime::Omp | AgentRuntime::Pi
+            if ai.base_url.is_none() || ai.model.is_none() =>
+        {
             Err(AppError::BadRequest(
                 "The OpenAI-compatible provider needs a base URL and a model id.".into(),
             ))
@@ -129,6 +143,22 @@ pub fn config_file(runtime: AgentRuntime, ai: &UserAiConfig) -> Option<(&'static
                 id = q(model),
             ),
         )),
+        AgentRuntime::Pi => Some((
+            "/home/agent/.pi/agent/models.json",
+            serde_json::json!({ "providers": { PROVIDER: {
+                "baseUrl": base_url,
+                "api": "openai-completions",
+                // pi sends a name without the `$` as the key itself
+                "apiKey": format!("${KEY_VAR}"),
+                "models": [{
+                    "id": model,
+                    "reasoning": true,
+                    "contextWindow": context_window,
+                    "maxTokens": max_output,
+                }],
+            }}})
+            .to_string(),
+        )),
     }
 }
 
@@ -141,7 +171,7 @@ fn model_spec(model: &str) -> String {
 }
 
 /// The shell command that runs the agent once in /home/agent/repo. `auth_env` is the
-/// `export ...` fragment for Claude Code; maki and omp get the key in [`KEY_VAR`].
+/// `export ...` fragment for Claude Code; maki, omp and pi get the key in [`KEY_VAR`].
 /// `resume` continues the previous session in the repo.
 pub fn agent_command(
     runtime: AgentRuntime,
@@ -182,15 +212,27 @@ pub fn agent_command(
                 model = shq(&model_spec(ai.model.as_deref().unwrap_or_default())),
             )
         }
+        AgentRuntime::Pi => {
+            let cont = if resume { " --continue" } else { "" };
+            // The prompt goes on stdin: as an argument, one starting with `@` names a file.
+            // Some endpoints refuse `medium` (Qwen4 does). omp then retries with the nearest
+            // level they accept, `high` for Qwen4; pi gives up.
+            format!(
+                "{prelude} {READ_KEY} && export {PI_ENV} && cd /home/agent/repo && \
+                 printf '%s' {prompt} | pi -p --mode json --no-approve --model {model} \
+                 --thinking high --append-system-prompt {sys}{cont}",
+                model = shq(&model_spec(ai.model.as_deref().unwrap_or_default())),
+            )
+        }
     }
 }
 
-/// What [`agent_command`]'s command reads on its stdin: maki's and omp's key, sent that way
-/// so it never shows on a command line (`ps` on the host or in the container).
+/// What [`agent_command`]'s command reads on its stdin: the key of maki, omp and pi, sent that
+/// way so it never shows on a command line (`ps` on the host or in the container).
 pub fn stdin_secret(runtime: AgentRuntime, ai: &UserAiConfig) -> Option<String> {
     match runtime {
         AgentRuntime::Claude => None,
-        AgentRuntime::Maki | AgentRuntime::Omp => Some(ai.api_key.clone()),
+        AgentRuntime::Maki | AgentRuntime::Omp | AgentRuntime::Pi => Some(ai.api_key.clone()),
     }
 }
 
@@ -213,34 +255,38 @@ fn shq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Translates omp's `--mode json` events into the Claude Code `stream-json` lines the
+/// Translates pi's and omp's `--mode json` events into the Claude Code `stream-json` lines the
 /// pipeline parses: one `assistant` line per finished assistant message, and one `result`
 /// line with the summed usage when the run ends. Other events produce nothing.
 #[derive(Default)]
-pub struct OmpAdapter {
+pub struct PiAdapter {
     input_tokens: i64,
     output_tokens: i64,
     cost_usd: f64,
     finished: bool,
+    failure: Option<String>,
 }
 
-impl OmpAdapter {
+impl PiAdapter {
     pub fn feed(&mut self, line: &str) -> Vec<String> {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             return Vec::new();
         };
         match v.get("type").and_then(|t| t.as_str()) {
             Some("message_end") => self.message_end(&v).into_iter().collect(),
-            Some("agent_end") if v.get("isTerminal").and_then(|t| t.as_bool()) != Some(false) => {
+            // omp's last event. pi's agent_end has no isTerminal, and a retry can follow it.
+            Some("agent_end") if v.get("isTerminal").and_then(|t| t.as_bool()) == Some(true) => {
                 self.result().into_iter().collect()
             }
+            // pi's last event
+            Some("agent_settled") => self.result().into_iter().collect(),
             _ => Vec::new(),
         }
     }
 
-    /// The `result` line, if the run's `agent_end` hasn't produced it already. Called once
-    /// more when the stream closes, so a run that ends without `agent_end` still reports
-    /// its usage.
+    /// The `result` line, if the run's last event hasn't produced it already. Called once
+    /// more when the stream closes, so a run that ends without that event still reports its
+    /// usage.
     pub fn result(&mut self) -> Option<String> {
         if self.finished {
             return None;
@@ -260,11 +306,24 @@ impl OmpAdapter {
         )
     }
 
+    /// Why the last model request failed, if it did. pi exits 0 in JSON mode even then.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
     fn message_end(&mut self, v: &serde_json::Value) -> Option<String> {
         let message = v.get("message")?;
         if message.get("role").and_then(|r| r.as_str()) != Some("assistant") {
             return None;
         }
+        let stop_reason = message.get("stopReason").and_then(|r| r.as_str());
+        self.failure = matches!(stop_reason, Some("error" | "aborted")).then(|| {
+            message
+                .get("errorMessage")
+                .and_then(|e| e.as_str())
+                .unwrap_or("the model request failed")
+                .to_string()
+        });
         if let Some(usage) = message.get("usage") {
             let int = |key: &str| usage.get(key).and_then(|n| n.as_i64()).unwrap_or(0);
             self.input_tokens += int("input");
@@ -407,6 +466,15 @@ mod tests {
         assert!(omp.contains("    apiKey: TEKTON_LLM_API_KEY\n"));
         assert!(omp.contains("      - id: \"qwen\\\"4\"\n"));
         assert!(!omp.contains("k'ey"));
+        let (path, pi) = config_file(AgentRuntime::Pi, &cfg).unwrap();
+        assert_eq!(path, "/home/agent/.pi/agent/models.json");
+        assert!(!pi.contains("k'ey"));
+        let pi: serde_json::Value = serde_json::from_str(&pi).unwrap();
+        let provider = &pi["providers"]["tekton"];
+        assert_eq!(provider["baseUrl"], "https://llm.example.com/v1");
+        assert_eq!(provider["apiKey"], "$TEKTON_LLM_API_KEY");
+        assert_eq!(provider["models"][0]["id"], "qwen\"4");
+        assert_eq!(provider["models"][0]["contextWindow"], 98_304);
         assert!(config_file(AgentRuntime::Claude, &cfg).is_none());
     }
 
@@ -429,8 +497,31 @@ mod tests {
     }
 
     #[test]
+    fn pi_reads_the_key_and_then_the_prompt_from_stdin() {
+        let cfg = openai("qwen4-35b-a3b");
+        let cmd = agent_command(AgentRuntime::Pi, &cfg, "", "", "sys", "@it's", false);
+        assert!(!cmd.contains("k'ey") && !cmd.contains("k'\\''ey"), "{cmd}");
+        assert!(cmd.contains(READ_KEY), "{cmd}");
+        assert!(
+            cmd.contains("printf '%s' '@it'\\''s' | pi -p --mode json --no-approve"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("--model 'tekton/qwen4-35b-a3b'"), "{cmd}");
+        assert!(
+            cmd.ends_with("--thinking high --append-system-prompt 'sys'"),
+            "{cmd}"
+        );
+        assert_eq!(
+            stdin_secret(AgentRuntime::Pi, &cfg).as_deref(),
+            Some("k'ey")
+        );
+        let cmd = agent_command(AgentRuntime::Pi, &cfg, "", "", "sys", "p", true);
+        assert!(cmd.ends_with(" --continue"), "{cmd}");
+    }
+
+    #[test]
     fn omp_events_become_claude_stream_json() {
-        let mut a = OmpAdapter::default();
+        let mut a = PiAdapter::default();
         assert!(a.feed(r#"{"type":"session","id":"x"}"#).is_empty());
         assert!(a.feed("not json").is_empty());
         let out = a.feed(
@@ -460,6 +551,26 @@ mod tests {
         assert_eq!(v["usage"]["input_tokens"], 105);
         assert_eq!(v["usage"]["output_tokens"], 21);
         assert_eq!(v["total_cost_usd"], 0.5);
+        assert_eq!(a.result(), None);
+    }
+
+    #[test]
+    fn a_pi_run_ends_when_it_settles_not_at_a_retried_agent_end() {
+        let mut a = PiAdapter::default();
+        a.feed(r#"{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":5,"output":0},"stopReason":"error","errorMessage":"529 overloaded"}}"#);
+        assert_eq!(a.failure(), Some("529 overloaded"));
+        assert!(a
+            .feed(r#"{"type":"agent_end","messages":[],"willRetry":true}"#)
+            .is_empty());
+        a.feed(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"usage":{"input":7,"output":2},"stopReason":"stop"}}"#);
+        assert!(a
+            .feed(r#"{"type":"agent_end","messages":[],"willRetry":false}"#)
+            .is_empty());
+        let end = a.feed(r#"{"type":"agent_settled","aborted":false}"#);
+        let v: serde_json::Value = serde_json::from_str(&end[0]).unwrap();
+        assert_eq!(v["usage"]["input_tokens"], 12);
+        assert_eq!(v["usage"]["output_tokens"], 2);
+        assert_eq!(a.failure(), None);
         assert_eq!(a.result(), None);
     }
 

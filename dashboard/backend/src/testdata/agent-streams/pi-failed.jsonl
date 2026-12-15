@@ -1,0 +1,5 @@
+{"type":"session","version":3,"id":"01a27b46-a823-756e-862f-780964274b1c","timestamp":"2026-12-15T19:55:57.860Z","cwd":"/home/agent/repo"}
+{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"/add calc"}],"timestamp":1797364557893}}
+{"type":"message_end","message":{"role":"assistant","content":[],"api":"openai-completions","provider":"tekton","model":"mock/qwen:4b","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","timestamp":1797364557901,"errorMessage":"401: {\"message\":\"bad key\"}","durationMs":17,"thinkingLevel":"medium"}}
+{"type":"agent_end","messages":[],"willRetry":false}
+{"type":"agent_settled","aborted":false}
