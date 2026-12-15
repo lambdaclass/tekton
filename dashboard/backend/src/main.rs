@@ -89,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
         // Tasks
         .route("/tasks", get(tasks::list_tasks))
         .route("/tasks", post(tasks::create_task))
+        .route("/task-sources", get(tasks::list_task_sources))
         .route("/tasks/{id}", get(tasks::get_task))
         .route("/tasks/{id}/logs", get(tasks::get_task_logs))
         .route("/tasks/{id}/subtasks", get(tasks::get_subtasks))

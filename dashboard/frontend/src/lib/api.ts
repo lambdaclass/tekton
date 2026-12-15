@@ -73,8 +73,14 @@ export interface PaginatedTasks {
   per_page: number;
 }
 
-/** What started a task: a person, an intake source or a cron job */
-export type TaskSource = 'manual' | 'intake' | 'cron';
+/** What started a task: a person, any intake source or cron job, or one of them by id */
+export type TaskSource = 'manual' | 'intake' | 'cron' | `intake:${number}` | `cron:${number}`;
+
+export interface TaskSourceChoice {
+  kind: 'intake' | 'cron';
+  id: number;
+  name: string;
+}
 
 export interface ListTasksParams {
   source?: TaskSource;
@@ -163,6 +169,8 @@ export const listTasks = (params?: ListTasksParams) => {
   const qs = searchParams.toString();
   return apiFetch<PaginatedTasks>(`/api/tasks${qs ? `?${qs}` : ''}`);
 };
+/** The intake sources and cron jobs with a task the user can see */
+export const listTaskSources = () => apiFetch<TaskSourceChoice[]>('/api/task-sources');
 export const getTask = (id: string) => apiFetch<Task>(`/api/tasks/${id}`);
 export type AgentRuntime = 'claude' | 'maki' | 'omp';
 export const HARNESSES: { value: AgentRuntime; label: string }[] = [

@@ -167,14 +167,45 @@ pub struct TaskAction {
 
 // ── Query params ──
 
-/// What started a task, from its `source_type`.
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// What started a task: `manual`, `intake` or `cron`, or one intake source or cron job by
+/// its id (`intake:3`, `cron:7`).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
 pub enum TaskSource {
     /// A person, or an agent splitting off a subtask
     Manual,
-    Intake,
-    Cron,
+    Intake(Option<i64>),
+    Cron(Option<i64>),
+}
+
+impl TryFrom<String> for TaskSource {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        let (kind, id) = match s.split_once(':') {
+            Some((kind, id)) => (kind, Some(id.parse().ok())),
+            None => (s.as_str(), None),
+        };
+        match (kind, id) {
+            ("manual", None) => Ok(Self::Manual),
+            ("intake", None) => Ok(Self::Intake(None)),
+            ("cron", None) => Ok(Self::Cron(None)),
+            ("intake", Some(Some(id))) => Ok(Self::Intake(Some(id))),
+            ("cron", Some(Some(id))) => Ok(Self::Cron(Some(id))),
+            _ => Err(format!(
+                "unknown source '{s}', expected manual, intake, cron, intake:<id> or cron:<id>"
+            )),
+        }
+    }
+}
+
+/// An intake source or cron job the task list can be filtered by.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TaskSourceChoice {
+    /// `intake` or `cron`
+    pub kind: String,
+    pub id: i64,
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -587,4 +618,30 @@ pub struct CronJobRun {
     pub pr_url: Option<String>,
     pub message: Option<String>,
     pub created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_source_parsing() {
+        let parse = |s: &str| TaskSource::try_from(s.to_string());
+        assert_eq!(parse("manual"), Ok(TaskSource::Manual));
+        assert_eq!(parse("intake"), Ok(TaskSource::Intake(None)));
+        assert_eq!(parse("cron"), Ok(TaskSource::Cron(None)));
+        assert_eq!(parse("intake:3"), Ok(TaskSource::Intake(Some(3))));
+        assert_eq!(parse("cron:7"), Ok(TaskSource::Cron(Some(7))));
+        for bad in [
+            "",
+            "nope",
+            "manual:1",
+            "cron:",
+            "cron:x",
+            "cron:1:2",
+            "intake:1 OR 1=1",
+        ] {
+            assert!(parse(bad).is_err(), "accepted '{bad}'");
+        }
+    }
 }

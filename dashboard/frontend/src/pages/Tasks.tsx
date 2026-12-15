@@ -3,7 +3,9 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   listTasks,
+  listTaskSources,
   type TaskSource,
+  type TaskSourceChoice,
   createTask,
   listRepos,
   uploadImage,
@@ -72,6 +74,27 @@ function SkeletonRow() {
   );
 }
 
+/** One group of the Source filter: all of a kind, then each by name */
+function TaskSourceOptions({ kind, label, all, choices }: {
+  kind: TaskSourceChoice['kind'];
+  label: string;
+  all: string;
+  choices: TaskSourceChoice[] | undefined;
+}) {
+  const ofKind = choices?.filter((c) => c.kind === kind) ?? [];
+  return (
+    <optgroup label={label}>
+      <option value={kind}>{all}</option>
+      {ofKind.map((c) => (
+        <option key={c.id} value={`${kind}:${c.id}`}>
+          {/* Names aren't unique */}
+          {ofKind.some((o) => o.id !== c.id && o.name === c.name) ? `${c.name} (#${c.id})` : c.name}
+        </option>
+      ))}
+    </optgroup>
+  );
+}
+
 export default function Tasks() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -129,6 +152,7 @@ export default function Tasks() {
 
   const tasks = data?.tasks;
   const total = data?.total ?? 0;
+  const { data: taskSources } = useQuery({ queryKey: ['task-sources'], queryFn: listTaskSources });
   const isFiltered = Boolean(search) || statusFilter !== 'all' || sourceFilter !== 'all';
   const totalPages = Math.max(1, Math.ceil(total / perPage));
 
@@ -450,12 +474,12 @@ export default function Tasks() {
           aria-label="Source"
           value={sourceFilter}
           onChange={(e) => { setSourceFilter(e.target.value as TaskSource | 'all'); setPage(1); setSelectedIndex(-1); }}
-          className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+          className="h-9 sm:max-w-56 rounded-md border border-input bg-background px-3 text-sm"
         >
           <option value="all">All sources</option>
           <option value="manual">Manual</option>
-          <option value="intake">Intake</option>
-          <option value="cron">Cron</option>
+          <TaskSourceOptions kind="intake" label="Intake" all="All intake" choices={taskSources} />
+          <TaskSourceOptions kind="cron" label="Cron jobs" all="All cron jobs" choices={taskSources} />
         </select>
         <div className="flex rounded-md border border-input overflow-hidden">
           <button

@@ -14,7 +14,7 @@ use crate::github_app::Access;
 use crate::mirror;
 use crate::models::{
     CreateTaskRequest, ListMessagesQuery, ListTasksQuery, PaginatedTasks, SendMessageRequest, Task,
-    TaskAction, TaskLog, TaskMessage, TaskSource, UpdateTaskNameRequest,
+    TaskAction, TaskLog, TaskMessage, TaskSource, TaskSourceChoice, UpdateTaskNameRequest,
 };
 use crate::policies;
 use crate::runtime::{self, AgentRuntime};
@@ -269,6 +269,53 @@ pub async fn upload_image(
     ))
 }
 
+/// The tasks `user` may list, as a condition on `tasks` and the values it binds from `$1` on:
+/// those they created and those in repos they have access to. `None` for admins, who see all.
+fn visible_tasks(user: &crate::models::Claims, org: &str) -> Option<(String, Vec<String>)> {
+    let login = || user.sub.clone();
+    match user.role.as_str() {
+        "admin" => None,
+        // Members can see tasks from any repo in the org, plus repos explicitly granted
+        "member" => Some((
+            "(created_by = $1 OR repo LIKE $2 OR repo IN \
+             (SELECT repo FROM user_repo_permissions WHERE github_login = $3))"
+                .into(),
+            vec![login(), format!("{org}/%"), login()],
+        )),
+        // Viewers only see tasks from repos explicitly granted
+        _ => Some((
+            "(created_by = $1 OR repo IN \
+             (SELECT repo FROM user_repo_permissions WHERE github_login = $2))"
+                .into(),
+            vec![login(), login()],
+        )),
+    }
+}
+
+/// GET /api/task-sources — the intake sources and cron jobs to filter the task list by: only
+/// those with a task the user can see, since their names can give away repos they can't.
+pub async fn list_task_sources(
+    user: AuthUser,
+    State(state): State<crate::AppState>,
+) -> Result<Json<Vec<TaskSourceChoice>>, AppError> {
+    let (visible, binds) = visible_tasks(&user.0, &state.config.github_org)
+        .unwrap_or_else(|| ("TRUE".into(), Vec::new()));
+    let sql = format!(
+        "SELECT 'intake' AS kind, s.id, s.name FROM intake_sources s WHERE s.id IN \
+         (SELECT i.source_id FROM intake_issues i WHERE i.id IN \
+          (SELECT intake_issue_id FROM tasks WHERE {visible})) \
+         UNION ALL \
+         SELECT 'cron' AS kind, c.id, c.name FROM cron_jobs c WHERE c.id IN \
+         (SELECT cron_job_id FROM tasks WHERE {visible}) \
+         ORDER BY kind, name, id"
+    );
+    let mut query = sqlx::query_as(&sql);
+    for value in &binds {
+        query = query.bind(value);
+    }
+    Ok(Json(query.fetch_all(&state.db).await?))
+}
+
 pub async fn list_tasks(
     user: AuthUser,
     State(state): State<crate::AppState>,
@@ -286,32 +333,10 @@ pub async fn list_tasks(
     // We'll collect bind values as strings for the dynamic query
     let mut bind_values: Vec<String> = Vec::new();
 
-    // Non-admin users see tasks they created OR tasks from repos they have access to
-    if user.0.role != "admin" {
-        let org_prefix = format!("{}/%", state.config.github_org);
-        if user.0.role == "member" {
-            // Members can see tasks from any repo in the org, plus repos explicitly granted
-            conditions.push(format!(
-                "(created_by = ${bind_idx} OR repo LIKE ${} OR repo IN \
-                 (SELECT repo FROM user_repo_permissions WHERE github_login = ${}))",
-                bind_idx + 1,
-                bind_idx + 2,
-            ));
-            bind_values.push(user.0.sub.clone());
-            bind_values.push(org_prefix);
-            bind_values.push(user.0.sub.clone());
-            bind_idx += 3;
-        } else {
-            // Viewers only see tasks from repos explicitly granted
-            conditions.push(format!(
-                "(created_by = ${bind_idx} OR repo IN \
-                 (SELECT repo FROM user_repo_permissions WHERE github_login = ${}))",
-                bind_idx + 1,
-            ));
-            bind_values.push(user.0.sub.clone());
-            bind_values.push(user.0.sub.clone());
-            bind_idx += 2;
-        }
+    if let Some((condition, binds)) = visible_tasks(&user.0, &state.config.github_org) {
+        conditions.push(condition);
+        bind_idx += binds.len() as u32;
+        bind_values.extend(binds);
     }
 
     if let Some(ref status) = params.status {
@@ -321,14 +346,17 @@ pub async fn list_tasks(
     }
     if let Some(source) = params.source {
         let condition = match source {
-            TaskSource::Intake => "COALESCE(source_type, '') LIKE 'intake\\_%'",
-            TaskSource::Cron => "COALESCE(source_type, '') = 'cron'",
-            TaskSource::Manual => {
-                "COALESCE(source_type, '') NOT LIKE 'intake\\_%' \
-                 AND COALESCE(source_type, '') <> 'cron'"
+            TaskSource::Intake(None) => "COALESCE(source_type, '') LIKE 'intake\\_%'".into(),
+            TaskSource::Intake(Some(id)) => {
+                format!("intake_issue_id IN (SELECT id FROM intake_issues WHERE source_id = {id})")
             }
+            TaskSource::Cron(None) => "COALESCE(source_type, '') = 'cron'".into(),
+            TaskSource::Cron(Some(id)) => format!("cron_job_id = {id}"),
+            TaskSource::Manual => "COALESCE(source_type, '') NOT LIKE 'intake\\_%' \
+                 AND COALESCE(source_type, '') <> 'cron'"
+                .into(),
         };
-        conditions.push(condition.into());
+        conditions.push(condition);
     }
     if let Some(ref repo) = params.repo {
         conditions.push(format!("repo = ${bind_idx}"));

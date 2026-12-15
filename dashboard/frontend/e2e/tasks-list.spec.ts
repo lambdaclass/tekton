@@ -83,6 +83,16 @@ test.describe('Tasks List', () => {
     await expect(intake).not.toBeVisible();
     await expect(cron).not.toBeVisible();
 
+    // One cron job or intake source, by name
+    await source.selectOption({ label: TEST_IDS.cron.job.name });
+    await expect(cron).toBeVisible();
+    await expect(manual).not.toBeVisible();
+    await source.selectOption({ label: TEST_IDS.intake.sources.github.name });
+    await expect(intake).toBeVisible();
+    await expect(cron).not.toBeVisible();
+    // A source that never started a task isn't offered
+    await expect(source.locator('option', { hasText: TEST_IDS.intake.sources.linear.name })).toHaveCount(0);
+
     // Combines with the status filter: every seeded intake task has started
     await source.selectOption('intake');
     await adminPage.getByLabel('Status', { exact: true }).selectOption('pending');
