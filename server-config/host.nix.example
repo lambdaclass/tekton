@@ -48,7 +48,8 @@
     useDHCP = false;
 
     # Must be public: nixbld-firewall.nix rejects builds' traffic to loopback
-    # and private addresses.
+    # and private addresses. The one exception is Tailscale's MagicDNS, which
+    # replaces these in resolv.conf when tailscaled manages DNS.
     nameservers = [ "1.1.1.1" "1.0.0.1" ];
 
     interfaces.enp3s0.ipv4.addresses = [{
