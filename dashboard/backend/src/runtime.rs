@@ -215,10 +215,12 @@ pub fn agent_command(
         AgentRuntime::Pi => {
             let cont = if resume { " --continue" } else { "" };
             // The prompt goes on stdin: as an argument, one starting with `@` names a file.
+            // Some endpoints refuse `medium` (Qwen4 does). omp then retries with the nearest
+            // level they accept, `high` for Qwen4; pi gives up.
             format!(
                 "{prelude} {READ_KEY} && export {PI_ENV} && cd /home/agent/repo && \
                  printf '%s' {prompt} | pi -p --mode json --no-approve --model {model} \
-                 --thinking medium --append-system-prompt {sys}{cont}",
+                 --thinking high --append-system-prompt {sys}{cont}",
                 model = shq(&model_spec(ai.model.as_deref().unwrap_or_default())),
             )
         }
@@ -505,7 +507,10 @@ mod tests {
             "{cmd}"
         );
         assert!(cmd.contains("--model 'tekton/qwen4-35b-a3b'"), "{cmd}");
-        assert!(cmd.ends_with("--append-system-prompt 'sys'"), "{cmd}");
+        assert!(
+            cmd.ends_with("--thinking high --append-system-prompt 'sys'"),
+            "{cmd}"
+        );
         assert_eq!(
             stdin_secret(AgentRuntime::Pi, &cfg).as_deref(),
             Some("k'ey")
