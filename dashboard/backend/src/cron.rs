@@ -222,6 +222,58 @@ pub async fn active_run(db: &PgPool, job_id: i64) -> Result<Option<String>, AppE
     .await?)
 }
 
+/// Fails when `ALLOWED_REPOS` is set and doesn't list `repo`.
+pub fn check_repo_allowed(config: &Config, repo: &str) -> Result<(), AppError> {
+    let allowed = &config.allowed_repos;
+    if allowed.is_empty() || allowed.iter().any(|r| r == repo) {
+        return Ok(());
+    }
+    Err(AppError::BadRequest(format!(
+        "Repo '{repo}' is not in the allowed list"
+    )))
+}
+
+/// What can have changed since the job was saved: the repo allowlist, the run_as_user's
+/// account, and the org's spend this month. The user's own budget doesn't apply, since runs
+/// use the global key.
+async fn check_may_run(config: &Config, db: &PgPool, job: &CronJob) -> Result<(), AppError> {
+    check_repo_allowed(config, &job.target_repo)?;
+    crate::auth::load_run_as_user_token(
+        db,
+        &config.secrets_encryption_key,
+        &job.run_as_user,
+        AppError::BadRequest,
+    )
+    .await?;
+    crate::cost::check_org_budget(db, &config.github_org).await
+}
+
+async fn spawn_run(
+    config: &Arc<Config>,
+    db: &PgPool,
+    task_channels: &TaskChannels,
+    job: &CronJob,
+) -> Result<Task, AppError> {
+    check_may_run(config, db, job).await?;
+    crate::tasks::spawn_task_internal(
+        config.clone(),
+        db.clone(),
+        task_channels.clone(),
+        crate::tasks::SpawnTaskParams {
+            prompt: job.prompt.clone(),
+            repo: job.target_repo.clone(),
+            base_branch: job.target_base_branch.clone(),
+            created_by: job.run_as_user.clone(),
+            requested_by: None,
+            source_type: Some(SOURCE_TYPE.into()),
+            intake_issue_id: None,
+            agent_source_id: job.agent_source_id,
+            cron_job_id: Some(job.id),
+        },
+    )
+    .await
+}
+
 /// Start a run of `job` unless its last one is still going, and record what happened.
 pub async fn start_run(
     config: &Arc<Config>,
@@ -234,24 +286,7 @@ pub async fn start_run(
         Some(task_id) => RunOutcome::Skipped {
             running_task_id: Some(task_id),
         },
-        None => match crate::tasks::spawn_task_internal(
-            config.clone(),
-            db.clone(),
-            task_channels.clone(),
-            crate::tasks::SpawnTaskParams {
-                prompt: job.prompt.clone(),
-                repo: job.target_repo.clone(),
-                base_branch: job.target_base_branch.clone(),
-                created_by: job.run_as_user.clone(),
-                requested_by: None,
-                source_type: Some(SOURCE_TYPE.into()),
-                intake_issue_id: None,
-                agent_source_id: job.agent_source_id,
-                cron_job_id: Some(job.id),
-            },
-        )
-        .await
-        {
+        None => match spawn_run(config, db, task_channels, job).await {
             Ok(task) => RunOutcome::Started(Box::new(task)),
             // Another run started between the check and the insert.
             Err(AppError::UserError { code, .. }) if code == RUN_IN_PROGRESS => {
@@ -259,6 +294,7 @@ pub async fn start_run(
                     running_task_id: active_run(db, job.id).await?,
                 }
             }
+            Err(AppError::BadRequest(why)) => RunOutcome::Failed(why),
             Err(e) => RunOutcome::Failed(e.to_string()),
         },
     };

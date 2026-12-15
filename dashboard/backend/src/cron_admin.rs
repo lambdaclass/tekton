@@ -23,13 +23,8 @@ async fn validate(
         return Err(AppError::BadRequest("Prompt is required".into()));
     }
     crate::intake::parse_owner_repo(&req.target_repo)?;
-    let allowed = &state.config.allowed_repos;
-    if !allowed.is_empty() && !allowed.contains(&req.target_repo) {
-        return Err(AppError::BadRequest(format!(
-            "Repo '{}' is not in the allowed list",
-            req.target_repo
-        )));
-    }
+    crate::cron::check_repo_allowed(&state.config, &req.target_repo)?;
+    crate::mirror::validate_branch(&base_branch(req))?;
     crate::intake_admin::run_as_user_token(state, &req.run_as_user).await?;
     if let Some(agent_source) = req.agent_source_id {
         crate::agent_sources::harness(&state.db, agent_source).await?;
@@ -42,6 +37,40 @@ fn base_branch(req: &CronJobRequest) -> String {
         Some(b) if !b.is_empty() => b.to_string(),
         _ => "main".into(),
     }
+}
+
+/// What a run does and as whom, for the audit log. The prompt itself stays out of it.
+fn audit_details(job: &CronJob) -> serde_json::Value {
+    serde_json::json!({
+        "job_id": job.id,
+        "name": &job.name,
+        "schedule": &job.schedule,
+        "target_base_branch": &job.target_base_branch,
+        "run_as_user": &job.run_as_user,
+        "agent_source_id": job.agent_source_id,
+    })
+}
+
+/// The fields an edit changed.
+fn changed_fields(before: &CronJob, after: &CronJob) -> Vec<&'static str> {
+    [
+        ("name", before.name != after.name),
+        ("schedule", before.schedule != after.schedule),
+        ("prompt", before.prompt != after.prompt),
+        ("target_repo", before.target_repo != after.target_repo),
+        (
+            "target_base_branch",
+            before.target_base_branch != after.target_base_branch,
+        ),
+        ("run_as_user", before.run_as_user != after.run_as_user),
+        (
+            "agent_source_id",
+            before.agent_source_id != after.agent_source_id,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(field, changed)| changed.then_some(field))
+    .collect()
 }
 
 async fn fetch_job(db: &sqlx::PgPool, id: i64) -> Result<CronJob, AppError> {
@@ -99,7 +128,7 @@ pub async fn create_job(
         "admin.cron_job_create",
         &admin.0.sub,
         Some(&job.target_repo),
-        serde_json::json!({ "job_id": job.id, "name": &job.name, "schedule": &job.schedule }),
+        audit_details(&job),
         None,
     )
     .await;
@@ -115,6 +144,7 @@ pub async fn update_job(
     Json(req): Json<CronJobRequest>,
 ) -> Result<Json<CronJob>, AppError> {
     let next_run_at = validate(&state, &req).await?;
+    let before = fetch_job(&state.db, id).await?;
 
     let job = sqlx::query_as::<_, CronJob>(&format!(
         "UPDATE cron_jobs j SET \
@@ -136,12 +166,14 @@ pub async fn update_job(
     .await?
     .ok_or_else(|| AppError::NotFound("Cron job not found".into()))?;
 
+    let mut details = audit_details(&job);
+    details["changed"] = serde_json::json!(changed_fields(&before, &job));
     crate::audit::log_event(
         &state.db,
         "admin.cron_job_update",
         &admin.0.sub,
         Some(&job.target_repo),
-        serde_json::json!({ "job_id": job.id, "schedule": &job.schedule }),
+        details,
         None,
     )
     .await;

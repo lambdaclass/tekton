@@ -615,6 +615,11 @@ INSERT INTO cron_jobs (name, schedule, prompt, target_repo, run_as_user, next_ru
 VALUES
     ('Nightly conflicts', '0 3 * * *', 'Fix merge conflicts on open PRs', 'testorg/testrepo', 'testadmin', NOW() + INTERVAL '1 day', 'testadmin');
 
+-- Its run_as_user no longer has an account, so its runs fail. Off, so only Run now starts one.
+INSERT INTO cron_jobs (name, enabled, schedule, prompt, target_repo, run_as_user, created_by)
+VALUES
+    ('Orphaned job', false, '0 4 * * *', 'Update the changelog', 'testorg/testrepo', 'departed-user', 'testadmin');
+
 -- The job's run that is still going. The spec sets its status again, since the backend's
 -- restart recovery fails cron runs it finds mid-turn. It's under a month old: only task-old
 -- may show "mo ago" (tasks-list.spec.ts).

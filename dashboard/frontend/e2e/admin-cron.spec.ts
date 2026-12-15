@@ -1,7 +1,7 @@
 import { APIRequestContext } from '@playwright/test';
 import { test, expect, TEST_IDS } from './fixtures';
 
-const { job, runningTask } = TEST_IDS.cron;
+const { job, runningTask, orphanedJob } = TEST_IDS.cron;
 
 interface CronJobRow {
   id: number;
@@ -79,6 +79,37 @@ test.describe('Admin - Cron Jobs section', () => {
     } finally {
       await setTaskStatus(page.request, runningTask, 'running_claude');
     }
+  });
+
+  test('a run fails when its run_as_user is gone', async ({ adminPage: page }) => {
+    await page.goto('/admin');
+    const section = page.locator('[class*="card"]').filter({ hasText: 'Cron Jobs' });
+    const row = section.locator('tr').filter({ hasText: orphanedJob.name });
+
+    await row.getByTitle('Run now').click();
+    await expect(row.getByText(`run_as_user '${orphanedJob.runAs}' not found`)).toBeVisible();
+    // No task was created for it
+    expect((await findJob(page.request, orphanedJob.name)).active_task_id).toBeNull();
+
+    await row.getByTitle('Run history').click();
+    const run = page.getByRole('dialog').locator('tbody tr').first();
+    await expect(run).toContainText('failed');
+    await expect(run).toContainText(orphanedJob.runAs);
+  });
+
+  test('rejects an invalid base branch', async ({ adminPage: page }) => {
+    const resp = await page.request.post('/api/admin/cron/jobs', {
+      data: {
+        name: 'Bad branch',
+        schedule: '0 6 * * 1',
+        prompt: 'Do something',
+        target_repo: 'testorg/testrepo',
+        target_base_branch: '--upload-pack=x',
+        run_as_user: 'testadmin',
+      },
+    });
+    expect(resp.status()).toBe(400);
+    expect((await resp.json()).error).toBe("Invalid branch name '--upload-pack=x'");
   });
 
   test('rejects an invalid schedule', async ({ adminPage: page }) => {
