@@ -4,6 +4,8 @@ mod audit;
 mod auth;
 mod config;
 mod cost;
+mod cron;
+mod cron_admin;
 mod db;
 mod error;
 mod github_app;
@@ -210,6 +212,16 @@ async fn main() -> anyhow::Result<()> {
             "/admin/intake/issues/{id}/status",
             patch(intake_admin::update_issue_status),
         )
+        // Admin: Cron jobs
+        .route("/admin/cron/jobs", get(cron_admin::list_jobs))
+        .route("/admin/cron/jobs", post(cron_admin::create_job))
+        .route(
+            "/admin/cron/jobs/{id}",
+            put(cron_admin::update_job).delete(cron_admin::delete_job),
+        )
+        .route("/admin/cron/jobs/{id}/toggle", post(cron_admin::toggle_job))
+        .route("/admin/cron/jobs/{id}/run", post(cron_admin::run_job))
+        .route("/admin/cron/jobs/{id}/runs", get(cron_admin::list_runs))
         // Admin: Server metrics (Prometheus)
         .route("/admin/server-metrics", get(server_metrics::server_metrics))
         // Admin: Audit Log
@@ -244,6 +256,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("TEST_MODE enabled — test-only endpoints are active");
         api.route("/auth/test-login", post(auth::test_login))
             .route("/test/intake/sync", post(test_intake_sync))
+            .route("/test/cron/jobs/{id}/tick", post(test_cron_tick))
             .route("/test/intake/slack-notify", post(test_intake_slack_notify))
             .route("/test/tasks/{id}/status", patch(test_update_task_status))
             .route(
@@ -283,6 +296,14 @@ async fn main() -> anyhow::Result<()> {
 
     // Start the intake daemon (polls external issue trackers)
     intake::start_intake_daemon(
+        state.config.clone(),
+        state.db.clone(),
+        state.task_channels.clone(),
+    )
+    .await;
+
+    // Start the cron daemon (starts tasks on admin-defined schedules)
+    cron::start_cron_daemon(
         state.config.clone(),
         state.db.clone(),
         state.task_channels.clone(),
@@ -336,6 +357,19 @@ async fn test_intake_sync(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> Result<axum::http::StatusCode, error::AppError> {
     intake::sync_intake_statuses(&state.db).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// Makes the job due and runs the scheduler once, as its next tick would.
+async fn test_cron_tick(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<axum::http::StatusCode, error::AppError> {
+    sqlx::query("UPDATE cron_jobs SET next_run_at = NOW() WHERE id = $1 AND enabled")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    cron::run_due_jobs(&state.config, &state.db, &state.task_channels).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

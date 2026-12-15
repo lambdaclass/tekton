@@ -574,3 +574,50 @@ VALUES
 INSERT INTO sentry_issues (source_id, sentry_issue_id, sentry_short_id, sentry_url, title, github_issue_number, github_issue_url)
 VALUES
     (1, '5001', 'BACKEND-1A', 'https://sentry.io/organizations/testorg-sentry/issues/5001/', 'KeyError: user_id', 950, 'https://github.com/testorg/testrepo/issues/950');
+
+-- ============================================================
+-- Cron jobs: tables and seed (admin-cron.spec.ts)
+-- ============================================================
+
+-- agent_source_id has no foreign key here: agent_sources may not exist until the backend's
+-- own migrations run.
+CREATE TABLE IF NOT EXISTS cron_jobs (
+    id BIGSERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT true,
+    schedule TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    target_repo TEXT NOT NULL,
+    target_base_branch TEXT NOT NULL DEFAULT 'main',
+    run_as_user TEXT NOT NULL,
+    agent_source_id BIGINT,
+    next_run_at TIMESTAMPTZ,
+    created_by TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS cron_job_runs (
+    id BIGSERIAL PRIMARY KEY,
+    job_id BIGINT NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+    trigger TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    task_id TEXT REFERENCES tasks(id),
+    message TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cron_job_id BIGINT REFERENCES cron_jobs(id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_one_active_run_per_cron_job ON tasks (cron_job_id)
+    WHERE cron_job_id IS NOT NULL AND status NOT IN ('completed', 'failed');
+
+INSERT INTO cron_jobs (name, schedule, prompt, target_repo, run_as_user, next_run_at, created_by)
+VALUES
+    ('Nightly conflicts', '0 3 * * *', 'Fix merge conflicts on open PRs', 'testorg/testrepo', 'testadmin', NOW() + INTERVAL '1 day', 'testadmin');
+
+-- The job's run that is still going. The spec sets its status again, since the backend's
+-- restart recovery fails cron runs it finds mid-turn.
+INSERT INTO tasks (id, prompt, repo, base_branch, branch_name, status, created_by, name, source_type, cron_job_id, created_at, updated_at)
+VALUES
+    ('task-cron-running', 'Fix merge conflicts on open PRs', 'testorg/testrepo', 'main', 'fix-conflicts-cronrn', 'running_claude', 'testadmin', 'fix-merge-conflicts', 'cron',
+     (SELECT id FROM cron_jobs WHERE name = 'Nightly conflicts'), NOW() - INTERVAL '40 days', NOW() - INTERVAL '40 days');

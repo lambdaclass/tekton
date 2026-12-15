@@ -525,3 +525,55 @@ pub struct SentryIssue {
     pub github_issue_url: String,
     pub created_at: String,
 }
+
+// ── Cron Jobs ──
+
+#[derive(Debug, Serialize, Deserialize, Clone, sqlx::FromRow)]
+pub struct CronJob {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    /// Five-field cron expression, in UTC (cron.rs)
+    pub schedule: String,
+    pub prompt: String,
+    pub target_repo: String,
+    pub target_base_branch: String,
+    pub run_as_user: String,
+    /// The agent source its tasks run with; `None` is the global key with Claude Code
+    pub agent_source_id: Option<i64>,
+    /// `None` while the job is disabled
+    pub next_run_at: Option<String>,
+    /// The run still going, if any: while there is one, ticks are skipped
+    pub active_task_id: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Creates a job, or replaces every field of one.
+#[derive(Debug, Deserialize)]
+pub struct CronJobRequest {
+    pub name: String,
+    pub schedule: String,
+    pub prompt: String,
+    pub target_repo: String,
+    pub target_base_branch: Option<String>,
+    pub run_as_user: String,
+    pub agent_source_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, sqlx::FromRow)]
+pub struct CronJobRun {
+    pub id: i64,
+    pub job_id: i64,
+    /// `schedule` or `manual`
+    pub trigger: String,
+    /// `started`, `skipped` (a run was still going) or `failed` (the task couldn't start)
+    pub outcome: String,
+    pub task_id: Option<String>,
+    pub task_name: Option<String>,
+    pub task_status: Option<String>,
+    pub pr_url: Option<String>,
+    pub message: Option<String>,
+    pub created_at: String,
+}
