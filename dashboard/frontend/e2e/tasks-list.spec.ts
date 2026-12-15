@@ -45,7 +45,7 @@ test.describe('Tasks List', () => {
     await expect(adminPage.locator('.line-clamp-2').first()).toBeVisible();
 
     // Filter by completed status
-    await adminPage.locator('select').selectOption('completed');
+    await adminPage.getByLabel('Status', { exact: true }).selectOption('completed');
     // Should show completed tasks and not pending ones
     await expect(adminPage.getByText('Implement user settings page')).toBeVisible();
     await expect(adminPage.getByText('Add dark mode support')).not.toBeVisible();
@@ -53,10 +53,40 @@ test.describe('Tasks List', () => {
 
   test('status filter shows all statuses option', async ({ adminPage }) => {
     await adminPage.goto('/tasks');
-    const select = adminPage.locator('select');
+    const select = adminPage.getByLabel('Status', { exact: true });
     await expect(select).toBeVisible();
     // Verify the default value is "all" (All statuses)
     await expect(select).toHaveValue('all');
+  });
+
+  test('source filter shows only tasks from that source', async ({ adminPage }) => {
+    await adminPage.goto('/tasks');
+    const manual = adminPage.getByText('Add dark mode support');
+    const intake = adminPage.getByText('Implement user settings page');
+    const cron = adminPage.getByText('Fix merge conflicts on open PRs');
+    const source = adminPage.getByLabel('Source', { exact: true });
+    await expect(source).toHaveValue('all');
+    await expect(manual).toBeVisible();
+
+    await source.selectOption('cron');
+    await expect(cron).toBeVisible();
+    await expect(manual).not.toBeVisible();
+    await expect(intake).not.toBeVisible();
+
+    await source.selectOption('intake');
+    await expect(intake).toBeVisible();
+    await expect(manual).not.toBeVisible();
+    await expect(cron).not.toBeVisible();
+
+    await source.selectOption('manual');
+    await expect(manual).toBeVisible();
+    await expect(intake).not.toBeVisible();
+    await expect(cron).not.toBeVisible();
+
+    // Combines with the status filter: every seeded intake task has started
+    await source.selectOption('intake');
+    await adminPage.getByLabel('Status', { exact: true }).selectOption('pending');
+    await expect(adminPage.getByText('No matching tasks')).toBeVisible();
   });
 
   test('search input filters tasks by text', async ({ adminPage }) => {
@@ -175,7 +205,7 @@ test.describe('Tasks List', () => {
     await expect(adminPage.locator('.line-clamp-2').first()).toBeVisible();
 
     // Change filter
-    await adminPage.locator('select').selectOption('failed');
+    await adminPage.getByLabel('Status', { exact: true }).selectOption('failed');
     await expect(adminPage.getByText('Migrate database to v2 schema')).toBeVisible();
   });
 

@@ -167,9 +167,20 @@ pub struct TaskAction {
 
 // ── Query params ──
 
+/// What started a task, from its `source_type`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskSource {
+    /// A person, or an agent splitting off a subtask
+    Manual,
+    Intake,
+    Cron,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListTasksQuery {
     pub status: Option<String>,
+    pub source: Option<TaskSource>,
     pub repo: Option<String>,
     pub created_by: Option<String>,
     pub search: Option<String>,

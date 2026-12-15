@@ -3,6 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   listTasks,
+  type TaskSource,
   createTask,
   listRepos,
   uploadImage,
@@ -80,6 +81,7 @@ export default function Tasks() {
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [sourceFilter, setSourceFilter] = useState<TaskSource | 'all'>('all');
   const [page, setPage] = useState(1);
   const perPage = 50;
 
@@ -115,6 +117,7 @@ export default function Tasks() {
     page,
     per_page: perPage,
     ...(statusFilter !== 'all' ? { status: statusFilter } : {}),
+    ...(sourceFilter !== 'all' ? { source: sourceFilter } : {}),
     ...(search ? { search } : {}),
   };
 
@@ -126,6 +129,7 @@ export default function Tasks() {
 
   const tasks = data?.tasks;
   const total = data?.total ?? 0;
+  const isFiltered = Boolean(search) || statusFilter !== 'all' || sourceFilter !== 'all';
   const totalPages = Math.max(1, Math.ceil(total / perPage));
 
   const [showCreate, setShowCreate] = useState(false);
@@ -433,6 +437,7 @@ export default function Tasks() {
           />
         </div>
         <select
+          aria-label="Status"
           value={statusFilter}
           onChange={(e) => { setStatusFilter(e.target.value); setPage(1); setSelectedIndex(-1); }}
           className="h-9 rounded-md border border-input bg-background px-3 text-sm"
@@ -440,6 +445,17 @@ export default function Tasks() {
           {STATUS_OPTIONS.map((s) => (
             <option key={s} value={s}>{s === 'all' ? 'All statuses' : s}</option>
           ))}
+        </select>
+        <select
+          aria-label="Source"
+          value={sourceFilter}
+          onChange={(e) => { setSourceFilter(e.target.value as TaskSource | 'all'); setPage(1); setSelectedIndex(-1); }}
+          className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+        >
+          <option value="all">All sources</option>
+          <option value="manual">Manual</option>
+          <option value="intake">Intake</option>
+          <option value="cron">Cron</option>
         </select>
         <div className="flex rounded-md border border-input overflow-hidden">
           <button
@@ -477,10 +493,10 @@ export default function Tasks() {
         <div className="flex flex-col items-center justify-center py-16 text-muted-foreground">
           <BrainCircuit className="size-12 mb-4 opacity-50" />
           <p className="text-lg font-medium mb-1">
-            {search || statusFilter !== 'all' ? 'No matching tasks' : 'No tasks yet'}
+            {isFiltered ? 'No matching tasks' : 'No tasks yet'}
           </p>
           <p className="text-sm">
-            {search || statusFilter !== 'all'
+            {isFiltered
               ? 'Try adjusting your search or filters'
               : 'Create a new task to get started'}
           </p>

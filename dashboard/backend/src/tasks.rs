@@ -14,7 +14,7 @@ use crate::github_app::Access;
 use crate::mirror;
 use crate::models::{
     CreateTaskRequest, ListMessagesQuery, ListTasksQuery, PaginatedTasks, SendMessageRequest, Task,
-    TaskAction, TaskLog, TaskMessage, UpdateTaskNameRequest,
+    TaskAction, TaskLog, TaskMessage, TaskSource, UpdateTaskNameRequest,
 };
 use crate::policies;
 use crate::runtime::{self, AgentRuntime};
@@ -318,6 +318,17 @@ pub async fn list_tasks(
         conditions.push(format!("status = ${bind_idx}"));
         bind_values.push(status.clone());
         bind_idx += 1;
+    }
+    if let Some(source) = params.source {
+        let condition = match source {
+            TaskSource::Intake => "COALESCE(source_type, '') LIKE 'intake\\_%'",
+            TaskSource::Cron => "COALESCE(source_type, '') = 'cron'",
+            TaskSource::Manual => {
+                "COALESCE(source_type, '') NOT LIKE 'intake\\_%' \
+                 AND COALESCE(source_type, '') <> 'cron'"
+            }
+        };
+        conditions.push(condition.into());
     }
     if let Some(ref repo) = params.repo {
         conditions.push(format!("repo = ${bind_idx}"));

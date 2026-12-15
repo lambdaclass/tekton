@@ -73,7 +73,11 @@ export interface PaginatedTasks {
   per_page: number;
 }
 
+/** What started a task: a person, an intake source or a cron job */
+export type TaskSource = 'manual' | 'intake' | 'cron';
+
 export interface ListTasksParams {
+  source?: TaskSource;
   status?: string;
   repo?: string;
   created_by?: string;
@@ -150,6 +154,7 @@ export const uploadImage = async (file: File): Promise<{ url: string }> => {
 export const listTasks = (params?: ListTasksParams) => {
   const searchParams = new URLSearchParams();
   if (params?.status) searchParams.set('status', params.status);
+  if (params?.source) searchParams.set('source', params.source);
   if (params?.repo) searchParams.set('repo', params.repo);
   if (params?.created_by) searchParams.set('created_by', params.created_by);
   if (params?.search) searchParams.set('search', params.search);
