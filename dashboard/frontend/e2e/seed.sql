@@ -616,8 +616,9 @@ VALUES
     ('Nightly conflicts', '0 3 * * *', 'Fix merge conflicts on open PRs', 'testorg/testrepo', 'testadmin', NOW() + INTERVAL '1 day', 'testadmin');
 
 -- The job's run that is still going. The spec sets its status again, since the backend's
--- restart recovery fails cron runs it finds mid-turn.
+-- restart recovery fails cron runs it finds mid-turn. It's under a month old: only task-old
+-- may show "mo ago" (tasks-list.spec.ts).
 INSERT INTO tasks (id, prompt, repo, base_branch, branch_name, status, created_by, name, source_type, cron_job_id, created_at, updated_at)
 VALUES
     ('task-cron-running', 'Fix merge conflicts on open PRs', 'testorg/testrepo', 'main', 'fix-conflicts-cronrn', 'running_claude', 'testadmin', 'fix-merge-conflicts', 'cron',
-     (SELECT id FROM cron_jobs WHERE name = 'Nightly conflicts'), NOW() - INTERVAL '40 days', NOW() - INTERVAL '40 days');
+     (SELECT id FROM cron_jobs WHERE name = 'Nightly conflicts'), NOW() - INTERVAL '20 days', NOW() - INTERVAL '20 days');
