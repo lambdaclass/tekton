@@ -353,6 +353,7 @@ async fn process_pending_issues(
                 source_type: Some(source_type),
                 intake_issue_id: Some(issue.id),
                 agent_source_id: issue.agent_source_id,
+                cron_job_id: None,
             },
         )
         .await

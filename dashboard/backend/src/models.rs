@@ -167,9 +167,51 @@ pub struct TaskAction {
 
 // ── Query params ──
 
+/// What started a task: `manual`, `intake` or `cron`, or one intake source or cron job by
+/// its id (`intake:3`, `cron:7`).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum TaskSource {
+    /// A person, or an agent splitting off a subtask
+    Manual,
+    Intake(Option<i64>),
+    Cron(Option<i64>),
+}
+
+impl TryFrom<String> for TaskSource {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        let (kind, id) = match s.split_once(':') {
+            Some((kind, id)) => (kind, Some(id.parse().ok())),
+            None => (s.as_str(), None),
+        };
+        match (kind, id) {
+            ("manual", None) => Ok(Self::Manual),
+            ("intake", None) => Ok(Self::Intake(None)),
+            ("cron", None) => Ok(Self::Cron(None)),
+            ("intake", Some(Some(id))) => Ok(Self::Intake(Some(id))),
+            ("cron", Some(Some(id))) => Ok(Self::Cron(Some(id))),
+            _ => Err(format!(
+                "unknown source '{s}', expected manual, intake, cron, intake:<id> or cron:<id>"
+            )),
+        }
+    }
+}
+
+/// An intake source or cron job the task list can be filtered by.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TaskSourceChoice {
+    /// `intake` or `cron`
+    pub kind: String,
+    pub id: i64,
+    pub name: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListTasksQuery {
     pub status: Option<String>,
+    pub source: Option<TaskSource>,
     pub repo: Option<String>,
     pub created_by: Option<String>,
     pub search: Option<String>,
@@ -524,4 +566,82 @@ pub struct SentryIssue {
     pub github_issue_number: i32,
     pub github_issue_url: String,
     pub created_at: String,
+}
+
+// ── Cron Jobs ──
+
+#[derive(Debug, Serialize, Deserialize, Clone, sqlx::FromRow)]
+pub struct CronJob {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    /// Five-field cron expression, in UTC (cron.rs)
+    pub schedule: String,
+    pub prompt: String,
+    pub target_repo: String,
+    pub target_base_branch: String,
+    pub run_as_user: String,
+    /// The agent source its tasks run with; `None` is the global key with Claude Code
+    pub agent_source_id: Option<i64>,
+    /// `None` while the job is disabled
+    pub next_run_at: Option<String>,
+    /// The run still going, if any: while there is one, ticks are skipped
+    pub active_task_id: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Creates a job, or replaces every field of one.
+#[derive(Debug, Deserialize)]
+pub struct CronJobRequest {
+    pub name: String,
+    pub schedule: String,
+    pub prompt: String,
+    pub target_repo: String,
+    pub target_base_branch: Option<String>,
+    pub run_as_user: String,
+    pub agent_source_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, sqlx::FromRow)]
+pub struct CronJobRun {
+    pub id: i64,
+    pub job_id: i64,
+    /// `schedule` or `manual`
+    pub trigger: String,
+    /// `started`, `skipped` (a run was still going) or `failed` (the task couldn't start)
+    pub outcome: String,
+    pub task_id: Option<String>,
+    pub task_name: Option<String>,
+    pub task_status: Option<String>,
+    pub pr_url: Option<String>,
+    pub message: Option<String>,
+    pub created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_source_parsing() {
+        let parse = |s: &str| TaskSource::try_from(s.to_string());
+        assert_eq!(parse("manual"), Ok(TaskSource::Manual));
+        assert_eq!(parse("intake"), Ok(TaskSource::Intake(None)));
+        assert_eq!(parse("cron"), Ok(TaskSource::Cron(None)));
+        assert_eq!(parse("intake:3"), Ok(TaskSource::Intake(Some(3))));
+        assert_eq!(parse("cron:7"), Ok(TaskSource::Cron(Some(7))));
+        for bad in [
+            "",
+            "nope",
+            "manual:1",
+            "cron:",
+            "cron:x",
+            "cron:1:2",
+            "intake:1 OR 1=1",
+        ] {
+            assert!(parse(bad).is_err(), "accepted '{bad}'");
+        }
+    }
 }

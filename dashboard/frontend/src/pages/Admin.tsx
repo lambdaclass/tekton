@@ -34,12 +34,21 @@ import {
   getPreviewSettings,
   setPreviewSettings,
   listAgentSources,
+  listCronJobs,
+  createCronJob,
+  updateCronJob,
+  deleteCronJob,
+  toggleCronJob,
+  runCronJob,
+  listCronJobRuns,
   createAgentSource,
   updateAgentSource,
   deleteAgentSource,
   HARNESSES,
 } from '@/lib/api';
 import type {
+  CronJob,
+  CronJobInput,
   PolicyPreset,
   IntakeSource,
   SentrySource,
@@ -62,10 +71,10 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
-import { Users, KeyRound, Shield, Building, Trash2, Plus, X, Settings, Zap, Eye, ScrollText, FlaskConical, Pencil, Info, Bug, Moon, Bot } from 'lucide-react';
+import { Users, KeyRound, Shield, Building, Trash2, Plus, X, Settings, Zap, Eye, ScrollText, FlaskConical, Pencil, Info, Bug, Moon, Bot, Clock, Play, History } from 'lucide-react';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Navigate } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 
 const ROLES = ['admin', 'member', 'viewer'] as const;
 
@@ -88,6 +97,7 @@ export default function Admin() {
       <AgentSourcesSection queryClient={queryClient} />
       <IntakeSourcesSection queryClient={queryClient} />
       <SentrySourcesSection queryClient={queryClient} />
+      <CronJobsSection queryClient={queryClient} />
     </div>
   );
 }
@@ -2915,6 +2925,429 @@ function SentryIssuesDialog({ sourceId, onClose }: { sourceId: number; onClose: 
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Close</Button>
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ── Cron jobs ──
+
+interface CronFormState {
+  name: string;
+  schedule: string;
+  prompt: string;
+  target_repo: string;
+  target_base_branch: string;
+  run_as_user: string;
+  agent_source_id: string;
+}
+
+const INITIAL_CRON_FORM: CronFormState = {
+  name: '',
+  schedule: '0 9 * * 1-5',
+  prompt: '',
+  target_repo: '',
+  target_base_branch: 'main',
+  run_as_user: '',
+  agent_source_id: '',
+};
+
+function cronFormToInput(form: CronFormState): CronJobInput {
+  return {
+    name: form.name.trim(),
+    schedule: form.schedule.trim(),
+    prompt: form.prompt,
+    target_repo: form.target_repo.trim(),
+    target_base_branch: form.target_base_branch.trim() || 'main',
+    run_as_user: form.run_as_user.trim(),
+    agent_source_id: form.agent_source_id ? Number(form.agent_source_id) : null,
+  };
+}
+
+function CronJobDialog({
+  mode,
+  open,
+  onOpenChange,
+  form,
+  setForm,
+  onSubmit,
+  mutation,
+}: {
+  mode: 'create' | 'edit';
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  form: CronFormState;
+  setForm: React.Dispatch<React.SetStateAction<CronFormState>>;
+  onSubmit: (e: React.FormEvent) => void;
+  mutation: { isPending: boolean; isError: boolean; error: Error | null };
+}) {
+  const isCreate = mode === 'create';
+  const { data: agentSources } = useQuery({ queryKey: ['agent-sources'], queryFn: listAgentSources, enabled: open });
+  const field = (key: keyof CronFormState) => ({
+    value: form[key],
+    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
+      setForm((s) => ({ ...s, [key]: e.target.value })),
+  });
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{isCreate ? 'Add Cron Job' : 'Edit Cron Job'}</DialogTitle>
+          <DialogDescription>
+            On each tick, a task runs this prompt in a fresh checkout of the repo and opens a PR with what it
+            changed. A tick is skipped while the job's previous run is still going.
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={onSubmit} className="space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor="cron-name">Name</Label>
+            <Input id="cron-name" placeholder="Fix conflicting PRs" required {...field('name')} />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="cron-schedule">Schedule (cron, UTC)</Label>
+            <Input id="cron-schedule" className="font-mono" placeholder="0 9 * * 1-5" required {...field('schedule')} />
+            <p className="text-xs text-muted-foreground">
+              Minute, hour, day of month, month, day of week. <code>*/30 * * * *</code> is every 30 minutes,{' '}
+              <code>0 9 * * 1-5</code> is 09:00 UTC on weekdays.
+            </p>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="cron-prompt">Prompt</Label>
+            <Textarea id="cron-prompt" rows={6} required {...field('prompt')} />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="cron-repo">Target Repo</Label>
+            <Input id="cron-repo" placeholder="owner/repo" required {...field('target_repo')} />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="cron-branch">Base Branch</Label>
+            <Input id="cron-branch" placeholder="main" {...field('target_base_branch')} />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="cron-user">Run As User</Label>
+            <Input id="cron-user" placeholder="username" required {...field('run_as_user')} />
+            <p className="text-xs text-muted-foreground">The task is created as this user and runs on the global AI key.</p>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="cron-agent-source">Agent source</Label>
+            <select id="cron-agent-source" className={SELECT_CLASS} {...field('agent_source_id')}>
+              <option value="">Default: Claude Code on the global key</option>
+              {agentSources?.map((a) => (
+                <option key={a.id} value={String(a.id)}>{a.name}</option>
+              ))}
+            </select>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={mutation.isPending}>
+              {mutation.isPending
+                ? (isCreate ? 'Creating...' : 'Saving...')
+                : (isCreate ? 'Create Job' : 'Save Changes')}
+            </Button>
+          </DialogFooter>
+          {mutation.isError && (
+            <p className="text-destructive text-sm">{(mutation.error as Error).message}</p>
+          )}
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function CronJobsSection({ queryClient }: { queryClient: ReturnType<typeof useQueryClient> }) {
+  const { data: me } = useQuery({ queryKey: ['me'], queryFn: getMe });
+  const [showAdd, setShowAdd] = useState(false);
+  const [newJob, setNewJob] = useState<CronFormState>({ ...INITIAL_CRON_FORM });
+  const [editJob, setEditJob] = useState<CronJob | null>(null);
+  const [editForm, setEditForm] = useState<CronFormState>({ ...INITIAL_CRON_FORM });
+  const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [runsJobId, setRunsJobId] = useState<number | null>(null);
+  const [runNotice, setRunNotice] = useState<{ jobId: number; text: string; error: boolean } | null>(null);
+
+  const { data: jobs, isLoading } = useQuery({
+    queryKey: ['admin-cron-jobs'],
+    queryFn: listCronJobs,
+    refetchInterval: 15000,
+  });
+  const invalidate = () => {
+    queryClient.invalidateQueries({ queryKey: ['admin-cron-jobs'] });
+    queryClient.invalidateQueries({ queryKey: ['admin-cron-runs'] });
+  };
+
+  const createMutation = useMutation({
+    mutationFn: createCronJob,
+    onSuccess: () => {
+      invalidate();
+      setShowAdd(false);
+    },
+  });
+  const updateMutation = useMutation({
+    mutationFn: ({ id, data }: { id: number; data: CronJobInput }) => updateCronJob(id, data),
+    onSuccess: () => {
+      invalidate();
+      setEditJob(null);
+    },
+  });
+  const deleteMutation = useMutation({
+    mutationFn: deleteCronJob,
+    onSuccess: () => {
+      invalidate();
+      setDeleteId(null);
+    },
+  });
+  const toggleMutation = useMutation({ mutationFn: toggleCronJob, onSuccess: invalidate });
+  const runMutation = useMutation({
+    mutationFn: runCronJob,
+    onSuccess: (result, jobId) => {
+      invalidate();
+      const text =
+        result.outcome === 'started'
+          ? 'Run started.'
+          : result.outcome === 'skipped'
+            ? 'Skipped: the previous run is still going.'
+            : `Could not start a run: ${result.message ?? 'unknown error'}`;
+      setRunNotice({ jobId, text, error: result.outcome === 'failed' });
+    },
+    onError: (e, jobId) => setRunNotice({ jobId, text: (e as Error).message, error: true }),
+  });
+
+  const openEdit = (j: CronJob) => {
+    setEditJob(j);
+    setEditForm({
+      name: j.name,
+      schedule: j.schedule,
+      prompt: j.prompt,
+      target_repo: j.target_repo,
+      target_base_branch: j.target_base_branch,
+      run_as_user: j.run_as_user,
+      agent_source_id: j.agent_source_id === null ? '' : String(j.agent_source_id),
+    });
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-center justify-between">
+          <CardTitle className="flex items-center gap-2">
+            <Clock className="size-5" />
+            Cron Jobs
+          </CardTitle>
+          <Button size="sm" onClick={() => { setNewJob({ ...INITIAL_CRON_FORM, run_as_user: me?.login ?? '' }); setShowAdd(true); }}>
+            <Plus className="size-4 mr-1" />
+            Add Cron Job
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {isLoading ? (
+          <p className="text-muted-foreground text-sm">Loading cron jobs...</p>
+        ) : !jobs?.length ? (
+          <p className="text-muted-foreground text-sm">No cron jobs configured.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b text-left text-xs uppercase tracking-wider text-muted-foreground">
+                  <th className="pb-2 pr-4 font-medium">Name</th>
+                  <th className="pb-2 pr-4 font-medium">Schedule (UTC)</th>
+                  <th className="pb-2 pr-4 font-medium">Target Repo</th>
+                  <th className="pb-2 pr-4 font-medium">Enabled</th>
+                  <th className="pb-2 pr-4 font-medium">Next Run</th>
+                  <th className="pb-2 pr-4 font-medium">Running</th>
+                  <th className="pb-2 font-medium">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {jobs.map((j) => (
+                  <tr key={j.id} className="border-b border-border/50 hover:bg-secondary/40 transition-colors duration-100">
+                    <td className="py-2 pr-4 font-mono">
+                      {j.name}
+                      {runNotice?.jobId === j.id && (
+                        <p className={`text-xs font-sans ${runNotice.error ? 'text-destructive' : 'text-muted-foreground'}`}>
+                          {runNotice.text}
+                        </p>
+                      )}
+                    </td>
+                    <td className="py-2 pr-4 font-mono text-xs">{j.schedule}</td>
+                    <td className="py-2 pr-4 font-mono">
+                      {j.target_repo}
+                      <span className="text-muted-foreground"> ({j.target_base_branch})</span>
+                    </td>
+                    <td className="py-2 pr-4">
+                      <Badge
+                        variant={j.enabled ? 'default' : 'outline'}
+                        className="cursor-pointer"
+                        onClick={() => toggleMutation.mutate(j.id)}
+                      >
+                        {j.enabled ? 'On' : 'Off'}
+                      </Badge>
+                    </td>
+                    <td className="py-2 pr-4 text-xs">
+                      {j.next_run_at ? new Date(j.next_run_at).toLocaleString() : '—'}
+                    </td>
+                    <td className="py-2 pr-4 text-xs">
+                      {j.active_task_id ? (
+                        <Link to={`/tasks/${j.active_task_id}`} className="text-primary underline font-mono">
+                          {j.active_task_id.slice(0, 6)}
+                        </Link>
+                      ) : (
+                        <span className="text-muted-foreground">Idle</span>
+                      )}
+                    </td>
+                    <td className="py-2">
+                      <div className="flex gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => runMutation.mutate(j.id)}
+                          disabled={runMutation.isPending}
+                          title="Run now"
+                        >
+                          <Play className="size-4" />
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => setRunsJobId(j.id)} title="Run history">
+                          <History className="size-4" />
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => openEdit(j)} title="Edit">
+                          <Pencil className="size-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setDeleteId(j.id)}
+                          className="text-destructive hover:text-destructive"
+                          title="Delete"
+                        >
+                          <Trash2 className="size-4" />
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <CronJobDialog
+          mode="create"
+          open={showAdd}
+          onOpenChange={setShowAdd}
+          form={newJob}
+          setForm={setNewJob}
+          onSubmit={(e) => { e.preventDefault(); createMutation.mutate(cronFormToInput(newJob)); }}
+          mutation={createMutation}
+        />
+
+        <CronJobDialog
+          mode="edit"
+          open={editJob !== null}
+          onOpenChange={(open) => { if (!open) setEditJob(null); }}
+          form={editForm}
+          setForm={setEditForm}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (editJob) updateMutation.mutate({ id: editJob.id, data: cronFormToInput(editForm) });
+          }}
+          mutation={updateMutation}
+        />
+
+        <Dialog open={deleteId !== null} onOpenChange={(open) => { if (!open) setDeleteId(null); }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Delete Cron Job</DialogTitle>
+              <DialogDescription>
+                No more runs will start. A run already going finishes on its own. This action cannot be undone.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setDeleteId(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => deleteId !== null && deleteMutation.mutate(deleteId)}
+                disabled={deleteMutation.isPending}
+              >
+                {deleteMutation.isPending ? 'Deleting...' : 'Delete'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {runsJobId !== null && <CronRunsDialog jobId={runsJobId} onClose={() => setRunsJobId(null)} />}
+      </CardContent>
+    </Card>
+  );
+}
+
+function CronRunsDialog({ jobId, onClose }: { jobId: number; onClose: () => void }) {
+  const { data: runs, isLoading } = useQuery({
+    queryKey: ['admin-cron-runs', jobId],
+    queryFn: () => listCronJobRuns(jobId),
+  });
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Run History</DialogTitle>
+          <DialogDescription>Each tick and Run now, newest first.</DialogDescription>
+        </DialogHeader>
+        {isLoading ? (
+          <p className="text-muted-foreground text-sm">Loading runs...</p>
+        ) : !runs?.length ? (
+          <p className="text-muted-foreground text-sm">No runs yet.</p>
+        ) : (
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b text-left text-xs uppercase tracking-wider text-muted-foreground">
+                <th className="pb-2 pr-4 font-medium">When</th>
+                <th className="pb-2 pr-4 font-medium">Trigger</th>
+                <th className="pb-2 pr-4 font-medium">Outcome</th>
+                <th className="pb-2 pr-4 font-medium">Task</th>
+                <th className="pb-2 font-medium">PR</th>
+              </tr>
+            </thead>
+            <tbody>
+              {runs.map((r) => (
+                <tr key={r.id} className="border-b border-border/50">
+                  <td className="py-2 pr-4 text-xs whitespace-nowrap">{r.created_at}</td>
+                  <td className="py-2 pr-4 text-xs">{r.trigger === 'manual' ? 'Run now' : 'Schedule'}</td>
+                  <td className="py-2 pr-4">
+                    <Badge
+                      variant={r.outcome === 'started' ? 'default' : r.outcome === 'failed' ? 'destructive' : 'secondary'}
+                      className="text-xs"
+                    >
+                      {r.outcome}
+                    </Badge>
+                    {r.message && (
+                      <p className="text-xs text-muted-foreground max-w-xs truncate" title={r.message}>{r.message}</p>
+                    )}
+                  </td>
+                  <td className="py-2 pr-4 text-xs">
+                    {r.task_id ? (
+                      <Link to={`/tasks/${r.task_id}`} className="text-primary underline">
+                        {r.task_name ?? r.task_id.slice(0, 6)}
+                      </Link>
+                    ) : '-'}
+                    {r.outcome === 'started' && r.task_status && (
+                      <span className="text-muted-foreground"> ({r.task_status})</span>
+                    )}
+                  </td>
+                  <td className="py-2 text-xs">
+                    {r.pr_url ? (
+                      <a href={r.pr_url} target="_blank" rel="noopener noreferrer" className="text-primary underline">
+                        PR
+                      </a>
+                    ) : '-'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </DialogContent>
     </Dialog>
   );

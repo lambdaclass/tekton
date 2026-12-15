@@ -26,6 +26,9 @@ pub struct Config {
     pub secrets_encryption_key: String,
     pub intake_enabled: bool,
     pub intake_max_global_concurrent: i32,
+    /// Runs cron jobs on their schedules (cron.rs). On unless CRON_ENABLED=false; jobs only
+    /// exist when an admin adds them.
+    pub cron_enabled: bool,
     pub github_webhook_secret: String,
     /// Base URL of the Slack Web API; tests point it at a mock server
     pub slack_api_url: String,
@@ -74,6 +77,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10),
+            cron_enabled: env::var("CRON_ENABLED").as_deref() != Ok("false"),
             github_webhook_secret: env::var("GITHUB_WEBHOOK_SECRET")
                 .unwrap_or_else(|_| String::new()),
             slack_api_url: env::var("SLACK_API_URL")

@@ -53,6 +53,8 @@ export default defineConfig({
       // Closed port: no Prometheus in tests, so the Server page shows its unavailable state.
       PROMETHEUS_URL: "http://127.0.0.1:1",
       TEST_MODE: "true",
+      // admin-cron.spec.ts runs the scheduler by hand through /api/test/cron/jobs/{id}/tick
+      CRON_ENABLED: "false",
       // intake-slack.spec.ts serves a mock Slack API here
       SLACK_API_URL: "http://localhost:3299",
       // task-create.spec.ts serves a mock GitHub API here

@@ -14,7 +14,7 @@ use crate::github_app::Access;
 use crate::mirror;
 use crate::models::{
     CreateTaskRequest, ListMessagesQuery, ListTasksQuery, PaginatedTasks, SendMessageRequest, Task,
-    TaskAction, TaskLog, TaskMessage, UpdateTaskNameRequest,
+    TaskAction, TaskLog, TaskMessage, TaskSource, TaskSourceChoice, UpdateTaskNameRequest,
 };
 use crate::policies;
 use crate::runtime::{self, AgentRuntime};
@@ -269,6 +269,53 @@ pub async fn upload_image(
     ))
 }
 
+/// The tasks `user` may list, as a condition on `tasks` and the values it binds from `$1` on:
+/// those they created and those in repos they have access to. `None` for admins, who see all.
+fn visible_tasks(user: &crate::models::Claims, org: &str) -> Option<(String, Vec<String>)> {
+    let login = || user.sub.clone();
+    match user.role.as_str() {
+        "admin" => None,
+        // Members can see tasks from any repo in the org, plus repos explicitly granted
+        "member" => Some((
+            "(created_by = $1 OR repo LIKE $2 OR repo IN \
+             (SELECT repo FROM user_repo_permissions WHERE github_login = $3))"
+                .into(),
+            vec![login(), format!("{org}/%"), login()],
+        )),
+        // Viewers only see tasks from repos explicitly granted
+        _ => Some((
+            "(created_by = $1 OR repo IN \
+             (SELECT repo FROM user_repo_permissions WHERE github_login = $2))"
+                .into(),
+            vec![login(), login()],
+        )),
+    }
+}
+
+/// GET /api/task-sources — the intake sources and cron jobs to filter the task list by: only
+/// those with a task the user can see, since their names can give away repos they can't.
+pub async fn list_task_sources(
+    user: AuthUser,
+    State(state): State<crate::AppState>,
+) -> Result<Json<Vec<TaskSourceChoice>>, AppError> {
+    let (visible, binds) = visible_tasks(&user.0, &state.config.github_org)
+        .unwrap_or_else(|| ("TRUE".into(), Vec::new()));
+    let sql = format!(
+        "SELECT 'intake' AS kind, s.id, s.name FROM intake_sources s WHERE s.id IN \
+         (SELECT i.source_id FROM intake_issues i WHERE i.id IN \
+          (SELECT intake_issue_id FROM tasks WHERE {visible})) \
+         UNION ALL \
+         SELECT 'cron' AS kind, c.id, c.name FROM cron_jobs c WHERE c.id IN \
+         (SELECT cron_job_id FROM tasks WHERE {visible}) \
+         ORDER BY kind, name, id"
+    );
+    let mut query = sqlx::query_as(&sql);
+    for value in &binds {
+        query = query.bind(value);
+    }
+    Ok(Json(query.fetch_all(&state.db).await?))
+}
+
 pub async fn list_tasks(
     user: AuthUser,
     State(state): State<crate::AppState>,
@@ -286,38 +333,30 @@ pub async fn list_tasks(
     // We'll collect bind values as strings for the dynamic query
     let mut bind_values: Vec<String> = Vec::new();
 
-    // Non-admin users see tasks they created OR tasks from repos they have access to
-    if user.0.role != "admin" {
-        let org_prefix = format!("{}/%", state.config.github_org);
-        if user.0.role == "member" {
-            // Members can see tasks from any repo in the org, plus repos explicitly granted
-            conditions.push(format!(
-                "(created_by = ${bind_idx} OR repo LIKE ${} OR repo IN \
-                 (SELECT repo FROM user_repo_permissions WHERE github_login = ${}))",
-                bind_idx + 1,
-                bind_idx + 2,
-            ));
-            bind_values.push(user.0.sub.clone());
-            bind_values.push(org_prefix);
-            bind_values.push(user.0.sub.clone());
-            bind_idx += 3;
-        } else {
-            // Viewers only see tasks from repos explicitly granted
-            conditions.push(format!(
-                "(created_by = ${bind_idx} OR repo IN \
-                 (SELECT repo FROM user_repo_permissions WHERE github_login = ${}))",
-                bind_idx + 1,
-            ));
-            bind_values.push(user.0.sub.clone());
-            bind_values.push(user.0.sub.clone());
-            bind_idx += 2;
-        }
+    if let Some((condition, binds)) = visible_tasks(&user.0, &state.config.github_org) {
+        conditions.push(condition);
+        bind_idx += binds.len() as u32;
+        bind_values.extend(binds);
     }
 
     if let Some(ref status) = params.status {
         conditions.push(format!("status = ${bind_idx}"));
         bind_values.push(status.clone());
         bind_idx += 1;
+    }
+    if let Some(source) = params.source {
+        let condition = match source {
+            TaskSource::Intake(None) => "COALESCE(source_type, '') LIKE 'intake\\_%'".into(),
+            TaskSource::Intake(Some(id)) => {
+                format!("intake_issue_id IN (SELECT id FROM intake_issues WHERE source_id = {id})")
+            }
+            TaskSource::Cron(None) => "COALESCE(source_type, '') = 'cron'".into(),
+            TaskSource::Cron(Some(id)) => format!("cron_job_id = {id}"),
+            TaskSource::Manual => "COALESCE(source_type, '') NOT LIKE 'intake\\_%' \
+                 AND COALESCE(source_type, '') <> 'cron'"
+                .into(),
+        };
+        conditions.push(condition);
     }
     if let Some(ref repo) = params.repo {
         conditions.push(format!("repo = ${bind_idx}"));
@@ -454,6 +493,8 @@ pub(crate) struct SpawnTaskParams {
     pub intake_issue_id: Option<i64>,
     /// The agent source the task runs with (agent_sources.rs)
     pub agent_source_id: Option<i64>,
+    /// The cron job the task is a run of (cron.rs)
+    pub cron_job_id: Option<i64>,
 }
 
 /// Internal task spawning for both HTTP handler and intake daemon.
@@ -473,6 +514,7 @@ pub(crate) async fn spawn_task_internal(
         source_type,
         intake_issue_id,
         agent_source_id,
+        cron_job_id,
     } = params;
     let runtime = match agent_source_id {
         Some(source) => crate::agent_sources::harness(&db, source).await?,
@@ -485,8 +527,8 @@ pub(crate) async fn spawn_task_internal(
     let short_id = id[..6].to_string();
 
     sqlx::query(
-        "INSERT INTO tasks (id, prompt, repo, base_branch, status, created_by, source_type, intake_issue_id, requested_by, agent_runtime, agent_source_id) \
-         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO tasks (id, prompt, repo, base_branch, status, created_by, source_type, intake_issue_id, requested_by, agent_runtime, agent_source_id, cron_job_id) \
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(&id)
     .bind(&prompt)
@@ -498,8 +540,10 @@ pub(crate) async fn spawn_task_internal(
     .bind(&requested_by)
     .bind(runtime.as_str())
     .bind(agent_source_id)
+    .bind(cron_job_id)
     .execute(&db)
-    .await?;
+    .await
+    .map_err(task_insert_error)?;
 
     record_state_transition(&db, &id, None, "pending").await;
 
@@ -580,6 +624,19 @@ pub(crate) async fn spawn_task_internal(
     });
 
     Ok(task)
+}
+
+/// A second unfinished run of a cron job is refused by the database (cron.rs).
+fn task_insert_error(e: sqlx::Error) -> AppError {
+    if let sqlx::Error::Database(ref db_err) = e {
+        if db_err.constraint() == Some(crate::cron::ONE_ACTIVE_RUN_INDEX) {
+            return AppError::UserError {
+                code: crate::cron::RUN_IN_PROGRESS,
+                message: "A run of this cron job is still going".into(),
+            };
+        }
+    }
+    e.into()
 }
 
 pub async fn create_task(
@@ -1091,20 +1148,27 @@ async fn run_task_pipeline(
     if outcome == PushOutcome::Pushed {
         save_system_message(db, task_id, "Changes pushed and preview updated ✓").await?;
     }
-    after_intake_turn(ctx, &agent_name, outcome, created_by, &tx).await;
+    let turn_action = after_intake_turn(ctx, &agent_name, outcome, created_by, &tx).await;
 
-    // Step 4: Follow-up loop
-    follow_up_loop(
-        ctx,
-        &agent_name,
-        &branch_name,
-        &mut branch_pushed,
-        &mut preview_created,
-        created_by,
-        &tx,
-        0,
-    )
-    .await?;
+    // Step 4: Follow-up loop. A cron job's run ends with its turn instead, once its PR is
+    // open, so the job's next tick can start a run (cron.rs).
+    if is_cron_run(db, task_id).await? {
+        if let Some(turn_action) = turn_action {
+            let _ = turn_action.await;
+        }
+    } else {
+        follow_up_loop(
+            ctx,
+            &agent_name,
+            &branch_name,
+            &mut branch_pushed,
+            &mut preview_created,
+            created_by,
+            &tx,
+            0,
+        )
+        .await?;
+    }
 
     // Step 5: Destroy agent container
     log_and_send(db, task_id, &tx, "[STEP] Destroying agent container...");
@@ -1950,7 +2014,7 @@ async fn follow_up_loop(
         if outcome == PushOutcome::Pushed {
             save_system_message(db, task_id, "Changes pushed and preview updated ✓").await?;
         }
-        after_intake_turn(ctx, agent_name, outcome, created_by, tx).await;
+        let _ = after_intake_turn(ctx, agent_name, outcome, created_by, tx).await;
 
         update_task_status(db, task_id, "awaiting_followup", None).await?;
         let _ = tx.send("[STATUS] Waiting for more follow-up messages...".to_string());
@@ -2231,7 +2295,7 @@ struct IntakeOrigin {
     allow_close_issue: bool,
 }
 
-/// `None` for tasks that didn't come from intake.
+/// `None` for tasks a person started. A cron job's run has an origin with no source issue.
 async fn intake_origin(db: &PgPool, task_id: &str) -> Result<Option<IntakeOrigin>, AppError> {
     let row = sqlx::query_as::<
         _,
@@ -2256,7 +2320,7 @@ async fn intake_origin(db: &PgPool, task_id: &str) -> Result<Option<IntakeOrigin
     .await?;
     Ok(match row {
         Some((source_type, requested_by, source_url, issue, allow_close_issue))
-            if is_intake_source_type(source_type.as_deref()) =>
+            if is_automated_source_type(source_type.as_deref()) =>
         {
             Some(IntakeOrigin {
                 requested_by,
@@ -2269,14 +2333,26 @@ async fn intake_origin(db: &PgPool, task_id: &str) -> Result<Option<IntakeOrigin
     })
 }
 
-/// Whether the task came from an intake source rather than a person. Nobody is around to
-/// click Create PR on these, so their PR is opened automatically.
+/// Whether the task came from an intake source or a cron job rather than a person. Nobody is
+/// around to click Create PR on these, so their PR is opened automatically.
 async fn is_intake_task(db: &PgPool, task_id: &str) -> Result<bool, AppError> {
     Ok(intake_origin(db, task_id).await?.is_some())
 }
 
-fn is_intake_source_type(source_type: Option<&str>) -> bool {
-    source_type.is_some_and(|t| t.starts_with("intake_"))
+/// Intake tasks and cron job runs: started by a source or a schedule an admin set up, not
+/// by a person.
+fn is_automated_source_type(source_type: Option<&str>) -> bool {
+    source_type.is_some_and(|t| t.starts_with("intake_") || t == crate::cron::SOURCE_TYPE)
+}
+
+/// Whether the task is a cron job's run, which ends after its turn (cron.rs).
+async fn is_cron_run(db: &PgPool, task_id: &str) -> Result<bool, AppError> {
+    let source_type: Option<String> =
+        sqlx::query_scalar("SELECT source_type FROM tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_one(db)
+            .await?;
+    Ok(source_type.as_deref() == Some(crate::cron::SOURCE_TYPE))
 }
 
 /// Single-quotes `s` for a shell command run in the agent.
@@ -3056,6 +3132,21 @@ pub async fn reopen_task(
         )));
     }
 
+    // A cron job's runs never overlap (cron.rs). The database refuses it anyway; this says why.
+    let other_run: Option<String> = sqlx::query_scalar(
+        "SELECT o.id FROM tasks t JOIN tasks o ON o.cron_job_id = t.cron_job_id AND o.id <> t.id \
+         WHERE t.id = $1 AND o.status NOT IN ('completed', 'failed') LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some(other) = other_run {
+        return Err(AppError::BadRequest(format!(
+            "Another run of this task's cron job is still going (task {other}). Reopen this \
+             one when it finishes."
+        )));
+    }
+
     let branch_name = task
         .branch_name
         .as_deref()
@@ -3634,6 +3725,25 @@ pub async fn recover_interrupted_tasks(
                         channels.remove(&task_id);
                     });
                 });
+            }
+            // Nobody is waiting on a cron run to send a follow-up, and while it sat in
+            // awaiting_followup its job would skip every tick: it fails, and a person can
+            // Reopen it.
+            "running_claude" if task.source_type.as_deref() == Some(crate::cron::SOURCE_TYPE) => {
+                tracing::info!(
+                    "Cron run {} was interrupted mid-turn, marking failed",
+                    task.id
+                );
+                let _ = update_task_status(
+                    &db,
+                    &task.id,
+                    "failed",
+                    Some("Interrupted by dashboard restart. Use Reopen to continue."),
+                )
+                .await;
+                if let Some(ref name) = task.agent_name {
+                    let _ = shell::destroy_agent(&config, name).await;
+                }
             }
             "running_claude" => {
                 let Some(branch_name) = task.branch_name.clone() else {
@@ -4297,15 +4407,17 @@ fn decide_turn_action(state: TurnState, report: Option<&AgentReport>) -> TurnAct
     }
 }
 
-/// After an intake task's turn: ask the agent for its report, then open or update the PR or
-/// close the source issue (#208). Failures are reported on the task but never fail it.
+/// After an intake task's or cron run's turn: ask the agent for its report, then open or
+/// update the PR or close the source issue (#208). Failures are reported on the task but never
+/// fail it. Returns the GitHub work, which runs in the background, for a caller that has to
+/// wait for it.
 async fn after_intake_turn(
     ctx: &PipelineCtx<'_>,
     agent_name: &str,
     outcome: PushOutcome,
     acting_user: &str,
     tx: &broadcast::Sender<String>,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     let &PipelineCtx {
         config,
         db,
@@ -4314,18 +4426,18 @@ async fn after_intake_turn(
     } = ctx;
     let origin = match intake_origin(db, task_id).await {
         Ok(Some(origin)) => origin,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(e) => {
             tracing::warn!("Could not tell whether task {task_id} is an intake task: {e}");
-            return;
+            return None;
         }
     };
     let task = match fetch_task(db, task_id).await {
         Ok(Some(task)) => task,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(e) => {
             tracing::warn!("Could not load task {task_id} after its turn: {e}");
-            return;
+            return None;
         }
     };
 
@@ -4434,9 +4546,9 @@ async fn after_intake_turn(
     let config = config.clone();
     let acting_user = acting_user.to_string();
     let tx = tx.clone();
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         apply_turn_action(&db, &config, &task, &acting_user, &tx, action, issue_number).await;
-    });
+    }))
 }
 
 /// Carry out `action` on GitHub as the App: nobody asked for intake work in person, so it
@@ -5061,11 +5173,13 @@ mod tests {
     }
 
     #[test]
-    fn intake_source_types() {
-        assert!(!is_intake_source_type(None));
-        assert!(!is_intake_source_type(Some("manual")));
-        assert!(is_intake_source_type(Some("intake_github")));
-        assert!(is_intake_source_type(Some("intake_linear")));
+    fn automated_source_types() {
+        assert!(!is_automated_source_type(None));
+        assert!(!is_automated_source_type(Some("manual")));
+        assert!(!is_automated_source_type(Some("cronjob")));
+        assert!(is_automated_source_type(Some("intake_github")));
+        assert!(is_automated_source_type(Some("intake_linear")));
+        assert!(is_automated_source_type(Some("cron")));
     }
 
     #[test]

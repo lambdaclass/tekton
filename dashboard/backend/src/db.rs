@@ -536,5 +536,62 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // Cron jobs: a schedule that starts a task with a fixed prompt (cron.rs). Times are UTC.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS cron_jobs (
+            id BIGSERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT true,
+            schedule TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            target_repo TEXT NOT NULL,
+            target_base_branch TEXT NOT NULL DEFAULT 'main',
+            run_as_user TEXT NOT NULL,
+            agent_source_id BIGINT REFERENCES agent_sources(id) ON DELETE SET NULL,
+            next_run_at TIMESTAMPTZ,
+            created_by TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    // One row per tick or Run now: the task it started, or why it didn't start one
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS cron_job_runs (
+            id BIGSERIAL PRIMARY KEY,
+            job_id BIGINT NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+            trigger TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            task_id TEXT REFERENCES tasks(id),
+            message TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS cron_job_runs_job ON cron_job_runs (job_id, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cron_job_id BIGINT \
+         REFERENCES cron_jobs(id) ON DELETE SET NULL",
+    )
+    .execute(pool)
+    .await?;
+    // At most one unfinished task per cron job, enforced by the database, so a tick that
+    // races a Run now or another dashboard can't start a second run.
+    sqlx::query(&format!(
+        "CREATE UNIQUE INDEX IF NOT EXISTS {} ON tasks (cron_job_id) \
+         WHERE cron_job_id IS NOT NULL AND status NOT IN ('completed', 'failed')",
+        crate::cron::ONE_ACTIVE_RUN_INDEX
+    ))
+    .execute(pool)
+    .await?;
+
     Ok(())
 }

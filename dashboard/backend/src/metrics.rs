@@ -209,6 +209,7 @@ pub async fn top_users(
          WHERE created_at >= NOW() - ($1 || ' days')::INTERVAL \
            AND created_by IS NOT NULL \
            AND COALESCE(source_type, '') NOT LIKE 'intake\\_%' \
+           AND COALESCE(source_type, '') <> 'cron' \
          GROUP BY created_by \
          ORDER BY task_count DESC, cost_usd DESC \
          LIMIT 10",

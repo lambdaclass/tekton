@@ -47,7 +47,7 @@ fn mirror_path(config: &Config, repo: &str) -> Result<PathBuf, AppError> {
     }
 }
 
-fn validate_branch(branch: &str) -> Result<(), AppError> {
+pub(crate) fn validate_branch(branch: &str) -> Result<(), AppError> {
     let ok = !branch.is_empty()
         && !branch.starts_with('-')
         && !branch.contains("..")

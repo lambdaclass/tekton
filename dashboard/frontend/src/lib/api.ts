@@ -73,7 +73,17 @@ export interface PaginatedTasks {
   per_page: number;
 }
 
+/** What started a task: a person, any intake source or cron job, or one of them by id */
+export type TaskSource = 'manual' | 'intake' | 'cron' | `intake:${number}` | `cron:${number}`;
+
+export interface TaskSourceChoice {
+  kind: 'intake' | 'cron';
+  id: number;
+  name: string;
+}
+
 export interface ListTasksParams {
+  source?: TaskSource;
   status?: string;
   repo?: string;
   created_by?: string;
@@ -150,6 +160,7 @@ export const uploadImage = async (file: File): Promise<{ url: string }> => {
 export const listTasks = (params?: ListTasksParams) => {
   const searchParams = new URLSearchParams();
   if (params?.status) searchParams.set('status', params.status);
+  if (params?.source) searchParams.set('source', params.source);
   if (params?.repo) searchParams.set('repo', params.repo);
   if (params?.created_by) searchParams.set('created_by', params.created_by);
   if (params?.search) searchParams.set('search', params.search);
@@ -158,6 +169,8 @@ export const listTasks = (params?: ListTasksParams) => {
   const qs = searchParams.toString();
   return apiFetch<PaginatedTasks>(`/api/tasks${qs ? `?${qs}` : ''}`);
 };
+/** The intake sources and cron jobs with a task the user can see */
+export const listTaskSources = () => apiFetch<TaskSourceChoice[]>('/api/task-sources');
 export const getTask = (id: string) => apiFetch<Task>(`/api/tasks/${id}`);
 export type AgentRuntime = 'claude' | 'maki' | 'omp';
 export const HARNESSES: { value: AgentRuntime; label: string }[] = [
@@ -654,6 +667,69 @@ export const listSentryIssues = (sourceId: number) =>
   apiFetch<SentryIssue[]>(`/api/admin/sentry/sources/${sourceId}/issues`);
 export const testSentrySource = (id: number) =>
   apiFetch<{ title: string; url: string; project: string }[]>(`/api/admin/sentry/sources/${id}/test`, { method: 'POST' });
+
+// Cron jobs (a schedule that starts a task with a fixed prompt; never two runs at once)
+export interface CronJob {
+  id: number;
+  name: string;
+  enabled: boolean;
+  /** Five-field cron expression, UTC */
+  schedule: string;
+  prompt: string;
+  target_repo: string;
+  target_base_branch: string;
+  run_as_user: string;
+  agent_source_id: number | null;
+  /** ISO time in UTC; null while disabled */
+  next_run_at: string | null;
+  /** The run still going: ticks are skipped until it finishes */
+  active_task_id: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CronJobInput {
+  name: string;
+  schedule: string;
+  prompt: string;
+  target_repo: string;
+  target_base_branch: string;
+  run_as_user: string;
+  agent_source_id: number | null;
+}
+
+export interface CronJobRun {
+  id: number;
+  job_id: number;
+  trigger: 'schedule' | 'manual';
+  outcome: 'started' | 'skipped' | 'failed';
+  task_id: string | null;
+  task_name: string | null;
+  task_status: string | null;
+  pr_url: string | null;
+  message: string | null;
+  created_at: string;
+}
+
+export interface CronRunResult {
+  outcome: 'started' | 'skipped' | 'failed';
+  task_id: string | null;
+  message: string | null;
+}
+
+export const listCronJobs = () => apiFetch<CronJob[]>('/api/admin/cron/jobs');
+export const createCronJob = (data: CronJobInput) =>
+  apiFetch<CronJob>('/api/admin/cron/jobs', { method: 'POST', body: JSON.stringify(data) });
+export const updateCronJob = (id: number, data: CronJobInput) =>
+  apiFetch<CronJob>(`/api/admin/cron/jobs/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+export const deleteCronJob = (id: number) =>
+  apiFetch<{ deleted: boolean }>(`/api/admin/cron/jobs/${id}`, { method: 'DELETE' });
+export const toggleCronJob = (id: number) =>
+  apiFetch<CronJob>(`/api/admin/cron/jobs/${id}/toggle`, { method: 'POST' });
+export const runCronJob = (id: number) =>
+  apiFetch<CronRunResult>(`/api/admin/cron/jobs/${id}/run`, { method: 'POST' });
+export const listCronJobRuns = (id: number) => apiFetch<CronJobRun[]>(`/api/admin/cron/jobs/${id}/runs`);
 
 // Webhooks
 export interface RepoWebhookInfo {
