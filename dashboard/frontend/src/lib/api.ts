@@ -521,6 +521,7 @@ export interface IntakeSource {
   max_concurrent_tasks: number;
   max_tasks_per_poll: number;
   auto_launch: boolean;
+  allow_close_issue: boolean;
   /** The agent source its tasks run with; null is the global key with Claude Code */
   agent_source_id: number | null;
   slack_channel_id: string | null;
@@ -564,6 +565,7 @@ export const createIntakeSource = (data: {
   run_as_user: string; poll_interval_secs?: number; max_concurrent_tasks?: number;
   max_tasks_per_poll?: number;
   auto_launch?: boolean;
+  allow_close_issue?: boolean;
   agent_source_id?: number;
   config?: Record<string, unknown>;
   slack_channel_id?: string; slack_bot_token?: string;

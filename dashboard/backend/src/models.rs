@@ -348,6 +348,8 @@ pub struct IntakeSource {
     pub max_tasks_per_poll: i32,
     /// New issues go straight to pending instead of the backlog
     pub auto_launch: bool,
+    /// The agent may close an issue that needs no change, with its reason as a comment
+    pub allow_close_issue: bool,
     /// The agent source its tasks run with; `None` is the global key with Claude Code
     pub agent_source_id: Option<i64>,
     pub slack_channel_id: Option<String>,
@@ -371,6 +373,7 @@ pub struct CreateIntakeSourceRequest {
     pub max_concurrent_tasks: Option<i32>,
     pub max_tasks_per_poll: Option<i32>,
     pub auto_launch: Option<bool>,
+    pub allow_close_issue: Option<bool>,
     /// The agent source its tasks run with; missing runs them on the global key
     pub agent_source_id: Option<i64>,
     /// Empty or missing leaves Slack off for the source
@@ -393,6 +396,7 @@ pub struct UpdateIntakeSourceRequest {
     pub max_concurrent_tasks: Option<i32>,
     pub max_tasks_per_poll: Option<i32>,
     pub auto_launch: Option<bool>,
+    pub allow_close_issue: Option<bool>,
     /// Missing keeps the current agent source; 0 goes back to the global key with Claude Code
     pub agent_source_id: Option<i64>,
     /// Missing keeps the current channel; empty turns Slack off for the

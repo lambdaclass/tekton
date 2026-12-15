@@ -11,6 +11,7 @@ use crate::models::{
 pub(crate) const SOURCE_COLUMNS: &str = "id, name, provider, enabled, config, target_repo, \
      target_base_branch, label_filter, prompt_template, run_as_user, \
      poll_interval_secs, max_concurrent_tasks, max_tasks_per_poll, auto_launch, \
+     allow_close_issue, \
      agent_source_id, slack_channel_id, slack_bot_token_encrypted IS NOT NULL AS has_slack_token, \
      created_by, \
      TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI:SS') as created_at, \
@@ -111,8 +112,9 @@ pub async fn create_source(
          (name, provider, config, target_repo, target_base_branch, \
           label_filter, prompt_template, run_as_user, poll_interval_secs, \
           max_concurrent_tasks, max_tasks_per_poll, created_by, \
-          slack_channel_id, slack_bot_token_encrypted, auto_launch, agent_source_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+          slack_channel_id, slack_bot_token_encrypted, auto_launch, allow_close_issue, \
+          agent_source_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
          RETURNING {SOURCE_COLUMNS}"
     ))
     .bind(&req.name)
@@ -130,6 +132,7 @@ pub async fn create_source(
     .bind(slack_channel)
     .bind(&slack_token)
     .bind(req.auto_launch.unwrap_or(false))
+    .bind(req.allow_close_issue.unwrap_or(false))
     .bind(req.agent_source_id)
     .fetch_one(&state.db)
     .await?;
@@ -248,6 +251,10 @@ pub async fn update_source(
         sets.push(format!("auto_launch = ${param_idx}"));
         param_idx += 1;
     }
+    if req.allow_close_issue.is_some() {
+        sets.push(format!("allow_close_issue = ${param_idx}"));
+        param_idx += 1;
+    }
     // 0 goes back to the default (the global key with Claude Code)
     let agent_source = req.agent_source_id.map(|id| (id != 0).then_some(id));
     if let Some(Some(id)) = agent_source {
@@ -317,6 +324,9 @@ pub async fn update_source(
     }
     if let Some(auto_launch) = req.auto_launch {
         query = query.bind(auto_launch);
+    }
+    if let Some(allow_close_issue) = req.allow_close_issue {
+        query = query.bind(allow_close_issue);
     }
     if let Some(id) = agent_source {
         query = query.bind(id);

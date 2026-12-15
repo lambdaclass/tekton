@@ -442,6 +442,8 @@ ALTER TABLE intake_issues ADD COLUMN IF NOT EXISTS slack_notified_status TEXT;
 ALTER TABLE intake_issues ADD COLUMN IF NOT EXISTS slack_notified_pr_url TEXT;
 ALTER TABLE intake_issues ADD COLUMN IF NOT EXISTS promoted_by TEXT;
 ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS auto_launch BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS allow_close_issue BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pr_tekton_hash TEXT;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS requested_by TEXT;
 
 -- ============================================================

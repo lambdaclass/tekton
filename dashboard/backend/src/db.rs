@@ -357,6 +357,8 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_type TEXT DEFAULT 'manual'",
         // For intake tasks: who moved the issue to pending on the board, if anyone
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS requested_by TEXT",
+        // Hash of the PR title and body the App last wrote (#208); NULL when it didn't open the PR
+        "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pr_tekton_hash TEXT",
         // The agent CLI the task runs on (runtime.rs)
         "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_runtime TEXT NOT NULL DEFAULT 'claude'",
         // The agent source it runs with, if any (agent_sources.rs). No foreign key: a task
@@ -467,6 +469,8 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         "ALTER TABLE intake_issues ADD COLUMN IF NOT EXISTS promoted_by TEXT",
         // New issues go straight to pending instead of waiting in the backlog
         "ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS auto_launch BOOLEAN NOT NULL DEFAULT false",
+        // The agent may close an issue that needs no change (#208); off unless an admin opts in
+        "ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS allow_close_issue BOOLEAN NOT NULL DEFAULT false",
         // The agent source its tasks run with; NULL is the global key with Claude Code
         "ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS agent_source_id BIGINT \
          REFERENCES agent_sources(id) ON DELETE SET NULL",
