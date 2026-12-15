@@ -6,7 +6,8 @@
     # maki v0.7.4, from its own flake.
     maki.url = "github:tontinton/maki/v0.7.4";
     # omp v19.5.0, from the nixpkgs commit that packaged it (its own flake adds a binary
-    # cache and more inputs). Used for omp alone, so moving our nixpkgs never rebuilds it.
+    # cache and more inputs), and pi v1.9.0 from the same commit. Used for these two alone,
+    # so moving our nixpkgs never rebuilds them.
     nixpkgs-omp.url = "github:NixOS/nixpkgs/8852a48431330e8acb970fe973134778c52baec3";
   };
 
@@ -38,6 +39,7 @@
           environment.systemPackages = [
             maki.packages.${system}.default
             nixpkgs-omp.legacyPackages.${system}.omp
+            nixpkgs-omp.legacyPackages.${system}.pi-coding-agent
           ];
         }
       ];

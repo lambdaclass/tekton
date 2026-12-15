@@ -1529,7 +1529,7 @@ function AgentSourcesSection({ queryClient }: { queryClient: ReturnType<typeof u
             <DialogHeader>
               <DialogTitle>{editing === 'new' ? 'Add Agent Source' : 'Edit Agent Source'}</DialogTitle>
               <DialogDescription>
-                maki and omp run on an OpenAI-compatible endpoint; Claude Code on Anthropic or OpenRouter.
+                maki, omp and pi run on an OpenAI-compatible endpoint; Claude Code on Anthropic or OpenRouter.
               </DialogDescription>
             </DialogHeader>
             <form onSubmit={handleSubmit} className="space-y-4">

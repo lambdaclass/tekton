@@ -21,7 +21,8 @@ pub struct UserAiConfig {
 }
 
 /// A provider that speaks the OpenAI chat completions API at a base URL of the admin's
-/// choosing. Only agent sources (agent_sources.rs) use it, with the maki or omp harness.
+/// choosing. Only agent sources (agent_sources.rs) use it, with the maki, omp or pi
+/// harness.
 pub const OPENAI_COMPATIBLE: &str = "openai-compatible";
 
 // ── CRUD helpers ──

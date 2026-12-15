@@ -34,7 +34,7 @@ export interface Task {
   name: string | null;
   pr_url: string | null;
   pr_number: number | null;
-  /** The harness the task runs: claude, maki or omp */
+  /** The harness the task runs: claude, maki, omp or pi */
   agent_runtime?: AgentRuntime;
   /** The agent source it runs with; null runs Claude Code on the usual settings */
   agent_source_id?: number | null;
@@ -159,11 +159,12 @@ export const listTasks = (params?: ListTasksParams) => {
   return apiFetch<PaginatedTasks>(`/api/tasks${qs ? `?${qs}` : ''}`);
 };
 export const getTask = (id: string) => apiFetch<Task>(`/api/tasks/${id}`);
-export type AgentRuntime = 'claude' | 'maki' | 'omp';
+export type AgentRuntime = 'claude' | 'maki' | 'omp' | 'pi';
 export const HARNESSES: { value: AgentRuntime; label: string }[] = [
   { value: 'claude', label: 'Claude Code' },
   { value: 'maki', label: 'maki' },
   { value: 'omp', label: 'omp' },
+  { value: 'pi', label: 'pi' },
 ];
 export const createTask = (data: { prompt: string; repo: string; base_branch?: string; image_urls?: string[]; custom_branch_name?: string; agent_source_id?: number }) =>
   apiFetch<Task>('/api/tasks', {

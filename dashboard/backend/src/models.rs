@@ -96,7 +96,7 @@ pub struct Task {
     pub compute_seconds: Option<i32>,
     pub intake_issue_id: Option<i64>,
     pub source_type: Option<String>,
-    /// The agent CLI: `claude`, `maki` or `omp` (runtime.rs)
+    /// The agent CLI: `claude`, `maki`, `omp` or `pi` (runtime.rs)
     pub agent_runtime: String,
     /// The agent source it runs with (agent_sources.rs); `None` runs Claude Code on the
     /// creator's or the global settings

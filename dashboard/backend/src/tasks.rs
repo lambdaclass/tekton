@@ -1401,6 +1401,7 @@ async fn run_agent(
     );
     let format = match runtime {
         AgentRuntime::Omp => shell::StreamFormat::Omp,
+        AgentRuntime::Pi => shell::StreamFormat::Pi,
         AgentRuntime::Claude | AgentRuntime::Maki => shell::StreamFormat::Claude,
     };
     shell::agent_exec_claude_streaming(
@@ -4329,7 +4330,7 @@ async fn after_intake_turn(
         }
     };
 
-    // The report forks the agent's Claude Code session, which maki and omp don't have: their
+    // The report forks the agent's Claude Code session, which maki, omp and pi don't have: their
     // tasks keep the behavior from before reports (#208).
     let runtime = AgentRuntime::parse(&task.agent_runtime).unwrap_or(AgentRuntime::Claude);
     let run = if runtime == AgentRuntime::Claude {

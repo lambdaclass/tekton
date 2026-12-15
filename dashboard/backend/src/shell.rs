@@ -38,8 +38,10 @@ pub struct ClaudeStreamResult {
 pub enum StreamFormat {
     /// Claude Code's `stream-json`, which maki writes too.
     Claude,
-    /// omp's `--mode json`, translated to `stream-json` by `runtime::OmpAdapter`.
+    /// omp's `--mode json`, translated to `stream-json` by `runtime::PiAdapter`.
     Omp,
+    /// pi's `--mode json`, translated the same way.
+    Pi,
 }
 
 /// Run a command and return its stdout.
@@ -563,8 +565,8 @@ pub async fn agent_exec_claude_streaming(
     let stdout_handle = tokio::spawn(async move {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
-        let mut omp = match format {
-            StreamFormat::Omp => Some(crate::runtime::OmpAdapter::default()),
+        let mut adapter = match format {
+            StreamFormat::Omp | StreamFormat::Pi => Some(crate::runtime::PiAdapter::default()),
             StreamFormat::Claude => None,
         };
         loop {
@@ -572,10 +574,10 @@ pub async fn agent_exec_claude_streaming(
                 Ok(Some(line)) => Some(line),
                 _ => None,
             };
-            let events = match (&mut omp, raw) {
+            let events = match (&mut adapter, raw) {
                 (None, Some(line)) => vec![line],
                 (Some(adapter), Some(line)) => adapter.feed(&line),
-                // The stream closed: an omp run that never sent agent_end still reports usage.
+                // The stream closed: a run that never sent its last event still reports usage.
                 (Some(adapter), None) => match adapter.result() {
                     Some(result) => vec![result],
                     None => break,
@@ -605,6 +607,10 @@ pub async fn agent_exec_claude_streaming(
                 }
             }
         }
+        match format {
+            StreamFormat::Pi => adapter.and_then(|a| a.failure().map(String::from)),
+            StreamFormat::Claude | StreamFormat::Omp => None,
+        }
     });
 
     let stderr_lines = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
@@ -622,7 +628,7 @@ pub async fn agent_exec_claude_streaming(
         }
     });
 
-    let _ = stdout_handle.await;
+    let failure = stdout_handle.await.ok().flatten();
     let _ = stderr_handle.await;
 
     let status = child
@@ -640,6 +646,9 @@ pub async fn agent_exec_claude_streaming(
         return Err(AppError::Internal(format!(
             "Claude streaming exited with status {status}{detail}"
         )));
+    }
+    if let Some(failure) = failure {
+        return Err(AppError::Internal(format!("The agent failed: {failure}")));
     }
 
     let text = claude_text.lock().await.clone();
@@ -680,7 +689,7 @@ fn extract_claude_text(line: &str) -> Option<String> {
 }
 
 /// The structured actions in a stream-json line: one per tool_use or non-empty text block of
-/// an assistant message (maki and omp put several in one message), or one for a result.
+/// an assistant message (maki, omp and pi put several in one message), or one for a result.
 fn extract_actions(line: &str) -> Vec<RawAction> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
         return Vec::new();
@@ -760,8 +769,8 @@ pub fn extract_token_usage(line: &str) -> Option<TokenUsage> {
 }
 
 /// A tool_use block as an icon and a short description. Claude Code names its tools `Read`,
-/// `Bash`, ... and takes `file_path`; maki and omp name them `read`, `bash`, ... and take
-/// `path`.
+/// `Bash`, ... and takes `file_path`; maki, omp and pi name them `read`, `bash`, ... and
+/// take `path`.
 fn describe_tool_use(block: &serde_json::Value) -> Option<(&'static str, String)> {
     let name = block.get("name")?.as_str()?;
     let input = block.get("input").unwrap_or(&serde_json::Value::Null);
@@ -897,7 +906,7 @@ mod tests {
 
     #[test]
     fn omp_json_from_a_real_run() {
-        let mut adapter = crate::runtime::OmpAdapter::default();
+        let mut adapter = crate::runtime::PiAdapter::default();
         let mut lines: Vec<String> = include_str!("testdata/agent-streams/omp.jsonl")
             .lines()
             .flat_map(|l| adapter.feed(l))
@@ -919,6 +928,34 @@ mod tests {
             "one result, from agent_end"
         );
         assert_eq!(logs.last().map(String::as_str), Some("✅ Agent finished"));
+    }
+
+    #[test]
+    fn pi_json_from_a_real_run() {
+        let mut adapter = crate::runtime::PiAdapter::default();
+        let lines: Vec<String> = include_str!("testdata/agent-streams/pi.jsonl")
+            .lines()
+            .flat_map(|l| adapter.feed(l))
+            .collect();
+        assert_eq!(adapter.failure(), None);
+        let (text, actions, usage, logs) = replay(&lines);
+        assert_eq!(
+            tool_uses(&actions),
+            ["Writing calc.py", "Running: ls"],
+            "{actions:?}"
+        );
+        assert_eq!(text, "Writing it.\nDone.\n");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (250, 25));
+        assert_eq!(logs.last().map(String::as_str), Some("✅ Agent finished"));
+    }
+
+    #[test]
+    fn a_pi_run_the_endpoint_refuses_is_a_failure() {
+        let mut adapter = crate::runtime::PiAdapter::default();
+        for line in include_str!("testdata/agent-streams/pi-failed.jsonl").lines() {
+            adapter.feed(line);
+        }
+        assert_eq!(adapter.failure(), Some("401: {\"message\":\"bad key\"}"));
     }
 
     fn process_exists(pid: libc::pid_t) -> bool {
