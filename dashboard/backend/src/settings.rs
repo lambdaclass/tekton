@@ -13,7 +13,16 @@ pub struct UserAiConfig {
     pub provider: String,
     pub api_key: String,
     pub model: Option<String>,
+    /// Agent sources with an [`OPENAI_COMPATIBLE`] provider only: the endpoint, e.g.
+    /// `https://llm.example.com/v1`. Always `None` for personal and global settings.
+    pub base_url: Option<String>,
+    /// Agent sources with an [`OPENAI_COMPATIBLE`] provider only: the context window in tokens.
+    pub context_window: Option<i32>,
 }
+
+/// A provider that speaks the OpenAI chat completions API at a base URL of the admin's
+/// choosing. Only agent sources (agent_sources.rs) use it, with the maki or omp harness.
+pub const OPENAI_COMPATIBLE: &str = "openai-compatible";
 
 // ── CRUD helpers ──
 
@@ -36,6 +45,8 @@ pub async fn get_user_ai_config(
                 provider,
                 api_key,
                 model,
+                base_url: None,
+                context_window: None,
             }))
         }
         _ => Ok(None),
@@ -92,6 +103,8 @@ pub async fn get_global_ai_config(
                 provider,
                 api_key,
                 model,
+                base_url: None,
+                context_window: None,
             }))
         }
         None => Ok(None),

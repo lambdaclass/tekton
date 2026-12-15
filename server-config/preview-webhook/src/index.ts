@@ -139,7 +139,7 @@ async function main(): Promise<void> {
             return;
           }
           // Record before building so a failed create can still be torn down
-          // by removing the label or closing the PR.
+          // by closing the PR.
           activePreviews.add(slug);
           slugByPR.set(mapKey, slug);
           await createPreview(repo, branch, slug);

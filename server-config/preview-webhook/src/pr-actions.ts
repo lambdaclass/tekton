@@ -1,32 +1,18 @@
 import type { PullRequestEvent } from "./github.js";
 
-// Previews are opt-in: a PR gets one only while it carries this label.
-export const PREVIEW_LABEL = "preview";
-
 export type PreviewAction = "create" | "update" | "destroy" | "ensure-link" | "ignore";
 
-// GitHub label names are unique regardless of case.
-function isPreviewLabel(name: string | undefined): boolean {
-  return name?.toLowerCase() === PREVIEW_LABEL;
-}
-
-function hasPreviewLabel(event: PullRequestEvent): boolean {
-  return (event.pull_request.labels ?? []).some((l) => isPreviewLabel(l.name));
-}
-
+// Every open PR gets a preview. Idle previews sleep, so an unvisited one costs
+// no memory.
 export function planAction(event: PullRequestEvent, hasPreview: boolean): PreviewAction {
   switch (event.action) {
     case "opened":
     case "reopened":
-      return !hasPreview && hasPreviewLabel(event) ? "create" : "ignore";
-    case "labeled":
-      return !hasPreview && event.pull_request.state === "open" && isPreviewLabel(event.label?.name)
-        ? "create"
-        : "ignore";
-    case "unlabeled":
-      return hasPreview && isPreviewLabel(event.label?.name) ? "destroy" : "ignore";
+      return hasPreview ? "ignore" : "create";
     case "synchronize":
-      return hasPreview ? "update" : "ignore";
+      // A PR opened while previews needed a label has none: its next push builds it.
+      if (hasPreview) return "update";
+      return event.pull_request.state === "open" ? "create" : "ignore";
     case "edited":
       return hasPreview ? "ensure-link" : "ignore";
     case "closed":
@@ -37,8 +23,8 @@ export function planAction(event: PullRequestEvent, hasPreview: boolean): Previe
 }
 
 // Runs tasks one at a time per key, in arrival order. GitHub can send `opened`
-// and `labeled` for the same PR back to back; serialising lets the second see
-// the preview the first created instead of building it twice.
+// and `synchronize` for the same PR back to back; serialising lets the second
+// see the preview the first created instead of building it twice.
 export class KeyedQueue {
   private tails = new Map<string, Promise<void>>();
 

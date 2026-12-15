@@ -29,10 +29,7 @@ export interface PullRequestEvent {
       ref: string;
     };
     merged: boolean;
-    labels?: { name: string }[];
   };
-  // Present on `labeled` / `unlabeled`: the label that was added or removed.
-  label?: { name: string };
 }
 
 export function parsePREvent(body: unknown): PullRequestEvent | null {

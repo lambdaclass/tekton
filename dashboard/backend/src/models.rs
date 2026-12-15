@@ -96,6 +96,11 @@ pub struct Task {
     pub compute_seconds: Option<i32>,
     pub intake_issue_id: Option<i64>,
     pub source_type: Option<String>,
+    /// The agent CLI: `claude`, `maki` or `omp` (runtime.rs)
+    pub agent_runtime: String,
+    /// The agent source it runs with (agent_sources.rs); `None` runs Claude Code on the
+    /// creator's or the global settings
+    pub agent_source_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +111,9 @@ pub struct CreateTaskRequest {
     pub parent_task_id: Option<String>,
     pub image_urls: Option<Vec<String>>,
     pub custom_branch_name: Option<String>,
+    /// The agent source to run with (agent_sources.rs); missing runs Claude Code on the
+    /// creator's or the global settings
+    pub agent_source_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -342,6 +350,8 @@ pub struct IntakeSource {
     pub auto_launch: bool,
     /// The agent may close an issue that needs no change, with its reason as a comment
     pub allow_close_issue: bool,
+    /// The agent source its tasks run with; `None` is the global key with Claude Code
+    pub agent_source_id: Option<i64>,
     pub slack_channel_id: Option<String>,
     pub has_slack_token: bool,
     pub created_by: String,
@@ -364,6 +374,8 @@ pub struct CreateIntakeSourceRequest {
     pub max_tasks_per_poll: Option<i32>,
     pub auto_launch: Option<bool>,
     pub allow_close_issue: Option<bool>,
+    /// The agent source its tasks run with; missing runs them on the global key
+    pub agent_source_id: Option<i64>,
     /// Empty or missing leaves Slack off for the source
     pub slack_channel_id: Option<String>,
     /// Write-only; required with a channel, and rejected without one
@@ -385,6 +397,8 @@ pub struct UpdateIntakeSourceRequest {
     pub max_tasks_per_poll: Option<i32>,
     pub auto_launch: Option<bool>,
     pub allow_close_issue: Option<bool>,
+    /// Missing keeps the current agent source; 0 goes back to the global key with Claude Code
+    pub agent_source_id: Option<i64>,
     /// Missing keeps the current channel; empty turns Slack off for the
     /// source and drops its token
     pub slack_channel_id: Option<String>,

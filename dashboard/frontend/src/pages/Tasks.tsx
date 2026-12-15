@@ -1,7 +1,15 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
-import { listTasks, createTask, listRepos, uploadImage, getMe, type ListTasksParams } from '@/lib/api';
+import {
+  listTasks,
+  createTask,
+  listRepos,
+  uploadImage,
+  getMe,
+  listAgentSourceChoices,
+  type ListTasksParams,
+} from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -127,6 +135,14 @@ export default function Tasks() {
   const [imageFiles, setImageFiles] = useState<File[]>([]);
   const [imagePreviews, setImagePreviews] = useState<string[]>([]);
   const [customBranch, setCustomBranch] = useState('');
+  // An agent source id, or '' for Claude Code on your settings. Kept between tasks, to run
+  // several with the same agent.
+  const [agentSource, setAgentSource] = useState('');
+  const { data: agentSources } = useQuery({
+    queryKey: ['agent-source-choices'],
+    queryFn: listAgentSourceChoices,
+  });
+  const agentSourceNames = agentSources && new Map(agentSources.map((a) => [a.id, a.name]));
   const [uploading, setUploading] = useState(false);
   const imageInputRef = useRef<HTMLInputElement>(null);
 
@@ -209,7 +225,7 @@ export default function Tasks() {
   };
 
   const createMutation = useMutation({
-    mutationFn: async (data: { prompt: string; repo: string; base_branch?: string; image_urls?: string[]; custom_branch_name?: string }) => {
+    mutationFn: async (data: Parameters<typeof createTask>[0]) => {
       return createTask(data);
     },
     onSuccess: () => {
@@ -246,6 +262,7 @@ export default function Tasks() {
       base_branch: baseBranch || undefined,
       image_urls,
       custom_branch_name: customBranch || undefined,
+      agent_source_id: agentSource ? Number(agentSource) : undefined,
     });
   };
 
@@ -374,6 +391,22 @@ export default function Tasks() {
                     placeholder="Auto-generated from task name if left blank"
                   />
                 </div>
+                <div className="space-y-2">
+                  <Label htmlFor="agent-source">Agent</Label>
+                  <select
+                    id="agent-source"
+                    value={agentSource}
+                    onChange={(e) => setAgentSource(e.target.value)}
+                    className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm"
+                  >
+                    <option value="">Claude Code (your AI settings)</option>
+                    {agentSources?.map((a) => (
+                      <option key={a.id} value={String(a.id)}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
               <Button type="submit" disabled={createMutation.isPending || uploading}>
                 {uploading ? 'Uploading images...' : createMutation.isPending ? 'Creating...' : 'Submit Task'}
@@ -478,6 +511,11 @@ export default function Tasks() {
                     <div className="flex items-center gap-4 text-xs text-muted-foreground min-w-0">
                       <span className="shrink-0">{t.repo}</span>
                       <span className="shrink-0">{t.base_branch}</span>
+                      {t.agent_source_id != null && (
+                        <span className="shrink-0">
+                          {agentSourceNames?.get(t.agent_source_id) ?? t.agent_runtime}
+                        </span>
+                      )}
                       {t.pr_url && (
                         <a
                           href={t.pr_url}
