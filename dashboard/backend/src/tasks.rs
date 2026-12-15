@@ -1332,6 +1332,22 @@ const REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Lines of `git diff --stat` shown to the report, counted from the end (the summary line).
 const REPORT_DIFF_STAT_LINES: usize = 60;
 
+/// The decrypted values of the repo's secrets. The agent and its reporter see them in
+/// `.env.sh`, so they are redacted from anything Tekton posts from either.
+async fn repo_secret_values(
+    db: &PgPool,
+    config: &Config,
+    repo: &str,
+) -> Result<Vec<String>, AppError> {
+    Ok(
+        secrets::load_secrets_for_repo(db, &config.secrets_encryption_key, repo)
+            .await?
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect(),
+    )
+}
+
 /// Ask a second Claude in the agent's container for a report on the turn (#208). It resumes
 /// a fork of the agent's session, so it knows what was done, but it has no tools and saves
 /// no session: the next `--continue` still resumes the agent's own.
@@ -1339,6 +1355,7 @@ async fn run_agent_report(
     ai: &settings::UserAiConfig,
     agent_name: &str,
     base_branch: &str,
+    repo_secrets: &[String],
 ) -> agent_report::ReportRun {
     // Context for the report only: it comes from the agent's container, so nothing is
     // decided on it.
@@ -1371,7 +1388,9 @@ async fn run_agent_report(
     );
     match shell::agent_exec_output(agent_name, &cmd, REPORT_TIMEOUT).await {
         Ok(out) if !out.stdout.is_empty() => {
-            agent_report::parse_cli_output(&String::from_utf8_lossy(&out.stdout), &[&ai.api_key])
+            let mut secrets: Vec<&str> = repo_secrets.iter().map(String::as_str).collect();
+            secrets.push(&ai.api_key);
+            agent_report::parse_cli_output(&String::from_utf8_lossy(&out.stdout), &secrets)
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2119,6 +2138,8 @@ struct IntakeOrigin {
     source_url: Option<String>,
     /// The source issue's number in the task's repo, when it is a GitHub issue there.
     issue_number: Option<u64>,
+    /// Whether the source lets the agent close an issue that needs no change.
+    allow_close_issue: bool,
 }
 
 /// `None` for tasks that didn't come from intake.
@@ -2130,10 +2151,12 @@ async fn intake_origin(db: &PgPool, task_id: &str) -> Result<Option<IntakeOrigin
             Option<String>,
             Option<String>,
             Option<String>,
+            bool,
         ),
     >(
         "SELECT t.source_type, t.requested_by, i.external_url, \
-         CASE WHEN s.provider = 'github' AND s.target_repo = t.repo THEN i.external_id END \
+         CASE WHEN s.provider = 'github' AND s.target_repo = t.repo THEN i.external_id END, \
+         COALESCE(s.allow_close_issue, false) \
          FROM tasks t \
          LEFT JOIN intake_issues i ON i.id = t.intake_issue_id \
          LEFT JOIN intake_sources s ON s.id = i.source_id \
@@ -2143,13 +2166,14 @@ async fn intake_origin(db: &PgPool, task_id: &str) -> Result<Option<IntakeOrigin
     .fetch_optional(db)
     .await?;
     Ok(match row {
-        Some((source_type, requested_by, source_url, issue))
+        Some((source_type, requested_by, source_url, issue, allow_close_issue))
             if is_intake_source_type(source_type.as_deref()) =>
         {
             Some(IntakeOrigin {
                 requested_by,
                 source_url,
                 issue_number: issue.and_then(|n| n.parse().ok()).filter(|&n| n > 0),
+                allow_close_issue,
             })
         }
         _ => None,
@@ -3906,9 +3930,15 @@ async fn open_pr_for_task(
 
     // The App's PRs come from issue text nobody vetted, so the fallback is cleaned like a
     // report is. A person's Create PR keeps its references.
+    let repo_secrets = if by_app {
+        repo_secret_values(db, config, &task.repo).await?
+    } else {
+        Vec::new()
+    };
+    let secrets: Vec<&str> = repo_secrets.iter().map(String::as_str).collect();
     let clean = |text: String| {
         if by_app {
-            agent_report::clean_untrusted(&text)
+            agent_report::clean_untrusted(&text, &secrets)
         } else {
             text
         }
@@ -4134,7 +4164,8 @@ struct TurnState {
     pushed: bool,
     has_pr: bool,
     branch_has_changes: bool,
-    has_issue: bool,
+    /// A GitHub issue in the task's repo, from a source that lets the agent close issues.
+    may_close_issue: bool,
 }
 
 fn decide_turn_action(state: TurnState, report: Option<&AgentReport>) -> TurnAction {
@@ -4156,14 +4187,15 @@ fn decide_turn_action(state: TurnState, report: Option<&AgentReport>) -> TurnAct
         _ if state.pushed && !state.has_pr => TurnAction::OpenPr(None),
         _ if state.pushed => TurnAction::Nothing,
         Outcome::CloseIssue(close_as)
-            if state.has_issue && !state.has_pr && !state.branch_has_changes =>
+            if state.may_close_issue && !state.has_pr && !state.branch_has_changes =>
         {
             TurnAction::CloseIssue {
                 close_as,
                 reason: report.reason.clone(),
             }
         }
-        // A close that the branch or PR contradicts still explains itself to a person.
+        // A close the source doesn't allow, or that the branch or PR contradicts, still
+        // explains itself to a person, and the issue stays open.
         Outcome::NoChanges | Outcome::CloseIssue(_) => TurnAction::Note(report.reason.clone()),
         // Claims changes, but nothing was pushed and there is no PR to describe them.
         Outcome::Changes => TurnAction::Nothing,
@@ -4203,9 +4235,20 @@ async fn after_intake_turn(
     };
 
     log_and_send(db, task_id, tx, "[STEP] Asking the agent for its report...");
-    let run = match task_ai_config(db, &config.secrets_encryption_key, task_id, acting_user).await {
-        Ok(ai) => run_agent_report(&ai, agent_name, &task.base_branch).await,
-        Err(e) => agent_report::ReportRun::failed(agent_report::ReportError::Exec(e.to_string())),
+    let run = match (
+        task_ai_config(db, &config.secrets_encryption_key, task_id, acting_user).await,
+        repo_secret_values(db, config, &task.repo).await,
+    ) {
+        (Ok(ai), Ok(repo_secrets)) => {
+            run_agent_report(&ai, agent_name, &task.base_branch, &repo_secrets).await
+        }
+        // Without the secrets nothing from the report can be published safely.
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!("Task {task_id}: could not prepare the agent report: {e}");
+            agent_report::ReportRun::failed(agent_report::ReportError::Exec(
+                "could not load the task's AI config or the repo's secrets".into(),
+            ))
+        }
     };
     if let Some(usage) = &run.usage {
         increment_token_usage(db, task_id, usage).await;
@@ -4225,7 +4268,10 @@ async fn after_intake_turn(
                 db,
                 task_id,
                 tx,
-                &format!("[WARN] No usable agent report ({e}), using defaults."),
+                &format!(
+                    "[WARN] No usable agent report ({}), using defaults.",
+                    e.summary()
+                ),
             );
             None
         }
@@ -4254,7 +4300,7 @@ async fn after_intake_turn(
         pushed,
         has_pr,
         branch_has_changes,
-        has_issue: origin.issue_number.is_some(),
+        may_close_issue: origin.issue_number.is_some() && origin.allow_close_issue,
     };
     let action = decide_turn_action(state, report);
     if let (Some(r), TurnAction::Nothing | TurnAction::OpenPr(None)) = (report, &action) {
@@ -4383,6 +4429,16 @@ async fn apply_turn_action(
                     )
                     .await;
                 }
+                // Rechecked just before closing: leave it open and say why.
+                Err(AppError::BadRequest(why)) => {
+                    log_and_send(
+                        db,
+                        task_id,
+                        tx,
+                        &format!("[STEP] Left issue #{number} open: {why}."),
+                    );
+                    let _ = save_system_message(db, task_id, &format!("Agent: {reason}")).await;
+                }
                 Err(e) => {
                     log_and_send(
                         db,
@@ -4485,11 +4541,24 @@ async fn close_source_issue(
     close_as: CloseAs,
     reason: &str,
 ) -> Result<(), AppError> {
+    // The report took a while: check again that the source still allows closing and that
+    // nobody opened or linked a PR in the meantime.
     let origin = intake_origin(db, &task.id).await?;
-    let (requester, source_url) = match origin {
-        Some(o) => (o.requested_by, o.source_url),
-        None => (None, None),
+    let pr_url: Option<String> = sqlx::query_scalar("SELECT pr_url FROM tasks WHERE id = $1")
+        .bind(&task.id)
+        .fetch_one(db)
+        .await?;
+    let Some(origin) = origin.filter(|o| o.allow_close_issue) else {
+        return Err(AppError::BadRequest(
+            "the intake source doesn't allow closing issues".into(),
+        ));
     };
+    if pr_url.is_some() {
+        return Err(AppError::BadRequest(
+            "a pull request was linked to the task".into(),
+        ));
+    }
+    let (requester, source_url) = (origin.requested_by, origin.source_url);
     let comment = format!(
         "{reason}{}",
         pr_footer(
@@ -4693,7 +4762,7 @@ mod tests {
             pushed,
             has_pr,
             branch_has_changes,
-            has_issue: true,
+            may_close_issue: true,
         }
     }
 
@@ -4814,7 +4883,7 @@ mod tests {
             state(false, true, false), // a PR is open
             state(false, false, true), // the branch has changes
             TurnState {
-                has_issue: false, // not a GitHub issue in the task's repo
+                may_close_issue: false, // the source doesn't allow it, or not a GitHub issue in the task's repo
                 ..state(false, false, false)
             },
         ];

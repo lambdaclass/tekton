@@ -1336,6 +1336,7 @@ interface IntakeFormState {
   poll_interval_secs: number;
   max_concurrent_tasks: number;
   auto_launch: boolean;
+  allow_close_issue: boolean;
   prompt_template: string;
   slack_channel_id: string;
   slack_bot_token: string;
@@ -1361,6 +1362,7 @@ const INITIAL_INTAKE_FORM: IntakeFormState = {
   poll_interval_secs: 300,
   max_concurrent_tasks: 3,
   auto_launch: false,
+  allow_close_issue: false,
   prompt_template: DEFAULT_PROMPT_TEMPLATE,
   slack_channel_id: '',
   slack_bot_token: '',
@@ -1530,6 +1532,24 @@ function IntakeSourceDialog({
               spending cap beyond the concurrency limit.
             </p>
           </div>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <input
+                id="intake-allow-close-issue"
+                type="checkbox"
+                className="size-4 accent-primary"
+                checked={form.allow_close_issue}
+                onChange={(e) => setForm((s) => ({ ...s, allow_close_issue: e.target.checked }))}
+              />
+              <Label htmlFor="intake-allow-close-issue">Let the agent close issues that need no change</Label>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              When the agent finds nothing to change (already fixed, can't reproduce, duplicate),
+              Tekton comments its reason on the issue and closes it, as long as the task opened no
+              pull request. Off, the reason only goes to the task chat and the issue stays open.
+              GitHub sources only.
+            </p>
+          </div>
           <div className="space-y-2">
             <div className="flex items-center gap-1.5">
               <Label htmlFor="intake-prompt">Prompt Template</Label>
@@ -1682,6 +1702,7 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       poll_interval_secs: s.poll_interval_secs,
       max_concurrent_tasks: s.max_concurrent_tasks,
       auto_launch: s.auto_launch,
+      allow_close_issue: s.allow_close_issue,
       prompt_template: s.prompt_template ?? DEFAULT_PROMPT_TEMPLATE,
       slack_channel_id: s.slack_channel_id ?? '',
       slack_bot_token: '',
@@ -1703,6 +1724,7 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       poll_interval_secs: editForm.poll_interval_secs,
       max_concurrent_tasks: editForm.max_concurrent_tasks,
       auto_launch: editForm.auto_launch,
+      allow_close_issue: editForm.allow_close_issue,
       slack_channel_id: editForm.slack_channel_id.trim(),
       slack_bot_token: editForm.slack_bot_token.trim() || undefined,
     };
@@ -1723,6 +1745,7 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
       poll_interval_secs: newSource.poll_interval_secs,
       max_concurrent_tasks: newSource.max_concurrent_tasks,
       auto_launch: newSource.auto_launch,
+      allow_close_issue: newSource.allow_close_issue,
       slack_channel_id: newSource.slack_channel_id.trim() || undefined,
       slack_bot_token: newSource.slack_bot_token.trim() || undefined,
     });
@@ -1770,6 +1793,9 @@ function IntakeSourcesSection({ queryClient }: { queryClient: ReturnType<typeof 
                         <Badge variant="secondary">{s.provider}</Badge>
                         {s.auto_launch && (
                           <Badge variant="outline" title="New issues start without being moved to Pending">Auto</Badge>
+                        )}
+                        {s.allow_close_issue && (
+                          <Badge variant="outline" title="The agent may close issues that need no change">Closes</Badge>
                         )}
                         {s.slack_channel_id && s.has_slack_token && (
                           <Badge variant="outline" title={`Posts to Slack channel ${s.slack_channel_id}`}>Slack</Badge>

@@ -340,6 +340,8 @@ pub struct IntakeSource {
     pub max_tasks_per_poll: i32,
     /// New issues go straight to pending instead of the backlog
     pub auto_launch: bool,
+    /// The agent may close an issue that needs no change, with its reason as a comment
+    pub allow_close_issue: bool,
     pub slack_channel_id: Option<String>,
     pub has_slack_token: bool,
     pub created_by: String,
@@ -361,6 +363,7 @@ pub struct CreateIntakeSourceRequest {
     pub max_concurrent_tasks: Option<i32>,
     pub max_tasks_per_poll: Option<i32>,
     pub auto_launch: Option<bool>,
+    pub allow_close_issue: Option<bool>,
     /// Empty or missing leaves Slack off for the source
     pub slack_channel_id: Option<String>,
     /// Write-only; required with a channel, and rejected without one
@@ -381,6 +384,7 @@ pub struct UpdateIntakeSourceRequest {
     pub max_concurrent_tasks: Option<i32>,
     pub max_tasks_per_poll: Option<i32>,
     pub auto_launch: Option<bool>,
+    pub allow_close_issue: Option<bool>,
     /// Missing keeps the current channel; empty turns Slack off for the
     /// source and drops its token
     pub slack_channel_id: Option<String>,

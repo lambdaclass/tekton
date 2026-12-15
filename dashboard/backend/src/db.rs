@@ -445,6 +445,8 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
         "ALTER TABLE intake_issues ADD COLUMN IF NOT EXISTS promoted_by TEXT",
         // New issues go straight to pending instead of waiting in the backlog
         "ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS auto_launch BOOLEAN NOT NULL DEFAULT false",
+        // The agent may close an issue that needs no change (#208); off unless an admin opts in
+        "ALTER TABLE intake_sources ADD COLUMN IF NOT EXISTS allow_close_issue BOOLEAN NOT NULL DEFAULT false",
     ] {
         sqlx::query(col_sql).execute(pool).await?;
     }

@@ -112,6 +112,27 @@ pub enum ReportError {
     Invalid(String),
 }
 
+impl ReportError {
+    /// What went wrong, without anything from the report or the CLI's output: safe for the
+    /// task log, where a failed parse would otherwise quote raw values.
+    pub fn summary(&self) -> String {
+        match self {
+            ReportError::Exec(_) => "the report could not run".into(),
+            ReportError::NotJson(_) => "the report was not valid JSON".into(),
+            ReportError::Cli(subtype) => {
+                let known = subtype.len() <= 40
+                    && subtype.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+                format!(
+                    "the report run ended with {}",
+                    if known { subtype.as_str() } else { "an error" }
+                )
+            }
+            ReportError::Missing => "the report had no structured output".into(),
+            ReportError::Invalid(_) => "the report did not match the schema".into(),
+        }
+    }
+}
+
 impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -288,8 +309,8 @@ fn redact(s: &str, secrets: &[&str]) -> String {
 
 /// For other untrusted text an App PR carries (the fallback title and body when there is no
 /// report): redact credential-shaped text and make references and mentions inert.
-pub fn clean_untrusted(s: &str) -> String {
-    neutralize(&redact(s, &[]))
+pub fn clean_untrusted(s: &str, secrets: &[&str]) -> String {
+    neutralize(&redact(s, secrets))
 }
 
 /// HTML entities, which could spell out `#` or `@` (`&#35;`, `&commat;`).
@@ -580,9 +601,10 @@ mod tests {
         let zw = '\u{200B}';
         assert_eq!(
             clean_untrusted(
-                "## Task\n\nFixes #12, cc @team, key sk-ant-abcdefghijklmnopqrstuvwxyz"
+                "## Task\n\nFixes #12, cc @team, key sk-ant-abcdefghijklmnopqrstuvwxyz, db hunter2-staging",
+                &["hunter2-staging"],
             ),
-            format!("## Task\n\nFixes #{zw}12, cc @{zw}team, key [redacted]")
+            format!("## Task\n\nFixes #{zw}12, cc @{zw}team, key [redacted], db [redacted]")
         );
     }
 
@@ -591,6 +613,32 @@ mod tests {
         let p = prompt(" app.py | 2 +-\n 1 file changed\n");
         assert!(p.ends_with("(git diff --stat):\n app.py | 2 +-\n 1 file changed\n"));
         assert!(prompt("  \n").ends_with("(git diff --stat):\n(no changes)\n"));
+    }
+
+    #[test]
+    fn error_summaries_quote_nothing_from_the_report() {
+        let leak = "sk-secret-value";
+        let errors = [
+            ReportError::Exec(format!("exit 1: {leak}")),
+            ReportError::NotJson(format!("expected value at {leak}")),
+            ReportError::Cli(format!("error_{leak}")),
+            ReportError::Missing,
+            ReportError::Invalid(format!("unknown variant `{leak}`")),
+        ];
+        for e in errors {
+            assert!(!e.summary().contains(leak), "{e:?}");
+        }
+        assert_eq!(
+            ReportError::Cli("error_max_turns".into()).summary(),
+            "the report run ended with error_max_turns"
+        );
+        // A bad field value from the report is what reached the task log before.
+        let bad = report(serde_json::json!({
+            "outcome": leak, "title": "t", "body": "", "reason": "r"
+        }))
+        .unwrap_err();
+        assert!(bad.to_string().contains(leak));
+        assert!(!bad.summary().contains(leak));
     }
 
     #[test]

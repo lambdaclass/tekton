@@ -511,6 +511,7 @@ export interface IntakeSource {
   max_concurrent_tasks: number;
   max_tasks_per_poll: number;
   auto_launch: boolean;
+  allow_close_issue: boolean;
   slack_channel_id: string | null;
   has_slack_token: boolean;
   created_by: string;
@@ -552,6 +553,7 @@ export const createIntakeSource = (data: {
   run_as_user: string; poll_interval_secs?: number; max_concurrent_tasks?: number;
   max_tasks_per_poll?: number;
   auto_launch?: boolean;
+  allow_close_issue?: boolean;
   config?: Record<string, unknown>;
   slack_channel_id?: string; slack_bot_token?: string;
 }) => apiFetch<IntakeSource>('/api/admin/intake/sources', { method: 'POST', body: JSON.stringify(data) });
