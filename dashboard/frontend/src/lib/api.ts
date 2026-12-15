@@ -34,6 +34,10 @@ export interface Task {
   name: string | null;
   pr_url: string | null;
   pr_number: number | null;
+  /** The harness the task runs: claude, maki or omp */
+  agent_runtime?: AgentRuntime;
+  /** The agent source it runs with; null runs Claude Code on the usual settings */
+  agent_source_id?: number | null;
 }
 
 export interface TaskMessage {
@@ -155,7 +159,13 @@ export const listTasks = (params?: ListTasksParams) => {
   return apiFetch<PaginatedTasks>(`/api/tasks${qs ? `?${qs}` : ''}`);
 };
 export const getTask = (id: string) => apiFetch<Task>(`/api/tasks/${id}`);
-export const createTask = (data: { prompt: string; repo: string; base_branch?: string; image_urls?: string[]; custom_branch_name?: string }) =>
+export type AgentRuntime = 'claude' | 'maki' | 'omp';
+export const HARNESSES: { value: AgentRuntime; label: string }[] = [
+  { value: 'claude', label: 'Claude Code' },
+  { value: 'maki', label: 'maki' },
+  { value: 'omp', label: 'omp' },
+];
+export const createTask = (data: { prompt: string; repo: string; base_branch?: string; image_urls?: string[]; custom_branch_name?: string; agent_source_id?: number }) =>
   apiFetch<Task>('/api/tasks', {
     method: 'POST',
     body: JSON.stringify(data),
@@ -511,6 +521,8 @@ export interface IntakeSource {
   max_concurrent_tasks: number;
   max_tasks_per_poll: number;
   auto_launch: boolean;
+  /** The agent source its tasks run with; null is the global key with Claude Code */
+  agent_source_id: number | null;
   slack_channel_id: string | null;
   has_slack_token: boolean;
   created_by: string;
@@ -552,6 +564,7 @@ export const createIntakeSource = (data: {
   run_as_user: string; poll_interval_secs?: number; max_concurrent_tasks?: number;
   max_tasks_per_poll?: number;
   auto_launch?: boolean;
+  agent_source_id?: number;
   config?: Record<string, unknown>;
   slack_channel_id?: string; slack_bot_token?: string;
 }) => apiFetch<IntakeSource>('/api/admin/intake/sources', { method: 'POST', body: JSON.stringify(data) });
@@ -662,3 +675,40 @@ export function connectTaskOutput(id: string): WebSocket {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   return new WebSocket(`${proto}//${location.host}/api/ws/tasks/${id}`);
 }
+
+// Agent sources: a harness plus the provider, endpoint, model and key it runs on
+export interface AgentSource {
+  id: number;
+  name: string;
+  harness: AgentRuntime;
+  provider: string;
+  base_url: string | null;
+  model: string | null;
+  context_window: number | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface AgentSourceInput {
+  name: string;
+  harness: AgentRuntime;
+  provider: string;
+  base_url?: string;
+  model?: string;
+  context_window?: number;
+  /** Required to create; omit to keep the stored key */
+  api_key?: string;
+}
+export interface AgentSourceChoice {
+  id: number;
+  name: string;
+  harness: AgentRuntime;
+}
+export const listAgentSources = () => apiFetch<AgentSource[]>('/api/admin/agent-sources');
+export const listAgentSourceChoices = () => apiFetch<AgentSourceChoice[]>('/api/agent-sources');
+export const createAgentSource = (data: AgentSourceInput) =>
+  apiFetch<AgentSource>('/api/admin/agent-sources', { method: 'POST', body: JSON.stringify(data) });
+export const updateAgentSource = (id: number, data: AgentSourceInput) =>
+  apiFetch<AgentSource>(`/api/admin/agent-sources/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+export const deleteAgentSource = (id: number) =>
+  apiFetch<{ deleted: boolean }>(`/api/admin/agent-sources/${id}`, { method: 'DELETE' });

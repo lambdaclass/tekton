@@ -11,7 +11,7 @@ use crate::models::{
 pub(crate) const SOURCE_COLUMNS: &str = "id, name, provider, enabled, config, target_repo, \
      target_base_branch, label_filter, prompt_template, run_as_user, \
      poll_interval_secs, max_concurrent_tasks, max_tasks_per_poll, auto_launch, \
-     slack_channel_id, slack_bot_token_encrypted IS NOT NULL AS has_slack_token, \
+     agent_source_id, slack_channel_id, slack_bot_token_encrypted IS NOT NULL AS has_slack_token, \
      created_by, \
      TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI:SS') as created_at, \
      TO_CHAR(updated_at, 'YYYY-MM-DD HH24:MI:SS') as updated_at";
@@ -79,6 +79,9 @@ pub async fn create_source(
 ) -> Result<Json<IntakeSource>, AppError> {
     // Validate that run_as_user exists and has a GitHub token
     run_as_user_token(&state, &req.run_as_user).await?;
+    if let Some(agent_source) = req.agent_source_id {
+        crate::agent_sources::harness(&state.db, agent_source).await?;
+    }
 
     let config = req.config.unwrap_or(serde_json::json!({}));
     let target_base_branch = req.target_base_branch.unwrap_or_else(|| "main".into());
@@ -108,8 +111,8 @@ pub async fn create_source(
          (name, provider, config, target_repo, target_base_branch, \
           label_filter, prompt_template, run_as_user, poll_interval_secs, \
           max_concurrent_tasks, max_tasks_per_poll, created_by, \
-          slack_channel_id, slack_bot_token_encrypted, auto_launch) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+          slack_channel_id, slack_bot_token_encrypted, auto_launch, agent_source_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
          RETURNING {SOURCE_COLUMNS}"
     ))
     .bind(&req.name)
@@ -127,6 +130,7 @@ pub async fn create_source(
     .bind(slack_channel)
     .bind(&slack_token)
     .bind(req.auto_launch.unwrap_or(false))
+    .bind(req.agent_source_id)
     .fetch_one(&state.db)
     .await?;
 
@@ -244,6 +248,15 @@ pub async fn update_source(
         sets.push(format!("auto_launch = ${param_idx}"));
         param_idx += 1;
     }
+    // 0 goes back to the default (the global key with Claude Code)
+    let agent_source = req.agent_source_id.map(|id| (id != 0).then_some(id));
+    if let Some(Some(id)) = agent_source {
+        crate::agent_sources::harness(&state.db, id).await?;
+    }
+    if agent_source.is_some() {
+        sets.push(format!("agent_source_id = ${param_idx}"));
+        param_idx += 1;
+    }
     if slack_off {
         sets.push("slack_channel_id = NULL, slack_bot_token_encrypted = NULL".into());
     }
@@ -304,6 +317,9 @@ pub async fn update_source(
     }
     if let Some(auto_launch) = req.auto_launch {
         query = query.bind(auto_launch);
+    }
+    if let Some(id) = agent_source {
+        query = query.bind(id);
     }
     if let Some(channel) = slack_channel {
         query = query.bind(channel);
