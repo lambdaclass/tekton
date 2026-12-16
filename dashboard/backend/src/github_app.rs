@@ -25,6 +25,8 @@ impl Access {
     pub const PUSH: Access = Access(&[("contents", "write")]);
     /// Open a PR, and read the branch diff for its description.
     pub const OPEN_PR: Access = Access(&[("contents", "read"), ("pull_requests", "write")]);
+    /// Read PRs with their reviews and changed files.
+    pub const READ_PRS: Access = Access(&[("contents", "read"), ("pull_requests", "read")]);
     /// Comment on and close an intake task's source issue.
     pub const CLOSE_ISSUE: Access = Access(&[("issues", "write")]);
 

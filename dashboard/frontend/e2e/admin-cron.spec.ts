@@ -1,13 +1,14 @@
 import { APIRequestContext } from '@playwright/test';
 import { test, expect, TEST_IDS } from './fixtures';
 
-const { job, runningTask, orphanedJob } = TEST_IDS.cron;
+const { job, runningTask, heldTask, orphanedJob } = TEST_IDS.cron;
 
 interface CronJobRow {
   id: number;
   name: string;
   next_run_at: string | null;
   active_task_id: string | null;
+  shared_prs: boolean;
 }
 
 async function findJob(request: APIRequestContext, name: string): Promise<CronJobRow> {
@@ -81,6 +82,24 @@ test.describe('Admin - Cron Jobs section', () => {
     }
   });
 
+  test('a task is not reopened while a run works on its PR', async ({ adminPage: page }) => {
+    await setTaskStatus(page.request, runningTask, 'running_claude');
+    const reopen = () => page.request.post(`/api/tasks/${heldTask.id}/reopen`);
+
+    const held = await reopen();
+    expect(held.status()).toBe(400);
+    expect((await held.json()).error).toContain(`pull request #${heldTask.pr} (task ${runningTask})`);
+
+    // Once the run finishes, its hold no longer counts: the next check is what refuses it
+    await setTaskStatus(page.request, runningTask, 'completed');
+    try {
+      const free = await reopen();
+      expect((await free.json()).error).not.toContain('pull request');
+    } finally {
+      await setTaskStatus(page.request, runningTask, 'running_claude');
+    }
+  });
+
   test('a run fails when its run_as_user is gone', async ({ adminPage: page }) => {
     await page.goto('/admin');
     const section = page.locator('[class*="card"]').filter({ hasText: 'Cron Jobs' });
@@ -139,6 +158,7 @@ test.describe('Admin - Cron Jobs section', () => {
     await dialog.getByLabel(/^Schedule/).fill('0 6 * * 1');
     await dialog.getByLabel('Prompt').fill('Bump outdated dependencies and fix what breaks');
     await dialog.getByLabel('Target Repo').fill('testorg/frontend');
+    await expect(dialog.getByLabel("Let runs update this job's open PRs")).not.toBeChecked();
     await dialog.getByRole('button', { name: 'Create Job' }).click();
     await expect(dialog).not.toBeVisible();
 
@@ -146,6 +166,7 @@ test.describe('Admin - Cron Jobs section', () => {
     await expect(row.getByText('0 6 * * 1')).toBeVisible();
     await expect(row.getByText('Idle')).toBeVisible();
     const created = await findJob(page.request, name);
+    expect(created.shared_prs).toBe(false);
     // Mondays at 06:00 UTC
     const next = new Date(created.next_run_at!);
     expect(next.getUTCDay()).toBe(1);
@@ -157,9 +178,12 @@ test.describe('Admin - Cron Jobs section', () => {
 
     await row.getByTitle('Edit').click();
     await dialog.getByLabel(/^Schedule/).fill('30 7 * * 2');
+    await dialog.getByLabel("Let runs update this job's open PRs").check();
     await dialog.getByRole('button', { name: 'Save Changes' }).click();
     await expect(dialog).not.toBeVisible();
     await expect(row.getByText('30 7 * * 2')).toBeVisible();
+    await expect(row.getByText('Updates PRs')).toBeVisible();
+    expect((await findJob(page.request, name)).shared_prs).toBe(true);
     // Still disabled, so still no next run
     expect((await findJob(page.request, name)).next_run_at).toBeNull();
 

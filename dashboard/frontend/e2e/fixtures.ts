@@ -56,6 +56,7 @@ export const TEST_IDS = {
   cron: {
     job: { name: 'Nightly conflicts', schedule: '0 3 * * *', repo: 'testorg/testrepo' },
     runningTask: 'task-cron-running',
+    heldTask: { id: 'task-cron-held', pr: 77 },
     orphanedJob: { name: 'Orphaned job', runAs: 'departed-user' },
   },
   sentry: {

@@ -24,6 +24,7 @@ mod sentry;
 mod sentry_admin;
 mod server_metrics;
 mod settings;
+mod shared_prs;
 mod shell;
 mod slack;
 mod tasks;

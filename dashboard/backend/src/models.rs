@@ -583,6 +583,8 @@ pub struct CronJob {
     pub run_as_user: String,
     /// The agent source its tasks run with; `None` is the global key with Claude Code
     pub agent_source_id: Option<i64>,
+    /// Whether its runs may read and push to the open PRs of its earlier runs (shared_prs.rs)
+    pub shared_prs: bool,
     /// `None` while the job is disabled
     pub next_run_at: Option<String>,
     /// The run still going, if any: while there is one, ticks are skipped
@@ -602,6 +604,8 @@ pub struct CronJobRequest {
     pub target_base_branch: Option<String>,
     pub run_as_user: String,
     pub agent_source_id: Option<i64>,
+    #[serde(default)]
+    pub shared_prs: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, sqlx::FromRow)]

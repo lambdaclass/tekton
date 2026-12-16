@@ -34,8 +34,20 @@ pub fn schema() -> String {
 }
 
 /// The question put to the fork of the agent's session. `diff_stat` is `git diff --stat`
-/// of the working tree against the base branch, empty when nothing changed.
-pub fn prompt(diff_stat: &str) -> String {
+/// of the working tree against the base branch, empty when nothing changed. `updated_prs` are
+/// the shared PRs (#234) the turn already pushed to.
+pub fn prompt(diff_stat: &str, updated_prs: &[i32]) -> String {
+    let updated = if updated_prs.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = updated_prs.iter().map(|n| format!("#{n}")).collect();
+        format!(
+            "Your commits on these existing pull requests are already pushed: {}. Report \
+             \"changes\" only for what is on this task's own branch, listed below. If that is \
+             nothing, report \"no_changes\" and say in the reason what you did on them.\n\n",
+            list.join(", ")
+        )
+    };
     let diff_stat = match diff_stat.trim() {
         "" => "(no changes)",
         _ => diff_stat.trim_end(),
@@ -60,7 +72,7 @@ pub fn prompt(diff_stat: &str) -> String {
          \n\
          Report only what you actually did in this session.\n\
          \n\
-         Changes on this branch against the base branch (git diff --stat):\n\
+         {updated}Changes on this branch against the base branch (git diff --stat):\n\
          {diff_stat}\n"
     )
 }
@@ -240,7 +252,7 @@ fn validate(raw: RawReport, secrets: &[&str]) -> Result<AgentReport, ReportError
 }
 
 /// Collapse all whitespace, newlines included, and drop control characters.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.split_whitespace()
         .map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>())
         .filter(|w| !w.is_empty())
@@ -249,7 +261,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// Keep newlines and tabs, drop other control characters, trim the ends.
-fn multiline(s: &str) -> String {
+pub(crate) fn multiline(s: &str) -> String {
     s.chars()
         .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
         .collect::<String>()
@@ -258,7 +270,7 @@ fn multiline(s: &str) -> String {
 }
 
 /// Cut to at most `max` characters, ending in "…" when anything was cut.
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
@@ -610,9 +622,11 @@ mod tests {
 
     #[test]
     fn prompt_includes_the_diff_stat() {
-        let p = prompt(" app.py | 2 +-\n 1 file changed\n");
+        let p = prompt(" app.py | 2 +-\n 1 file changed\n", &[]);
         assert!(p.ends_with("(git diff --stat):\n app.py | 2 +-\n 1 file changed\n"));
-        assert!(prompt("  \n").ends_with("(git diff --stat):\n(no changes)\n"));
+        assert!(prompt("  \n", &[]).ends_with("(git diff --stat):\n(no changes)\n"));
+        assert!(!p.contains("already pushed"));
+        assert!(prompt("", &[7, 12]).contains("already pushed: #7, #12."));
     }
 
     #[test]

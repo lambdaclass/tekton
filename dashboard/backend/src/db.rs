@@ -583,6 +583,25 @@ async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+    // Its runs may read and push to the open PRs of its earlier runs (shared_prs.rs)
+    sqlx::query(
+        "ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS shared_prs BOOLEAN NOT NULL DEFAULT false",
+    )
+    .execute(pool)
+    .await?;
+    // The task working on each PR. The key is what keeps two tasks off the same one; a row
+    // counts only while its task is unfinished.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS pr_holds (
+            repo TEXT NOT NULL,
+            pr_number INTEGER NOT NULL,
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            held_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (repo, pr_number)
+        )",
+    )
+    .execute(pool)
+    .await?;
     // At most one unfinished task per cron job, enforced by the database, so a tick that
     // races a Run now or another dashboard can't start a second run.
     sqlx::query(&format!(
