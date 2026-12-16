@@ -39,6 +39,9 @@
             maki.packages.${system}.default
             nixpkgs-omp.legacyPackages.${system}.omp
           ];
+          # Lets agents run `nix build`, `nix develop` and other flake commands in a repo.
+          # Client side only: builds go to the host's nix-daemon, which has its own settings.
+          nix.settings.experimental-features = [ "nix-command" "flakes" ];
         }
       ];
     };
