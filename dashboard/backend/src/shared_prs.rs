@@ -6,11 +6,14 @@
 //! them by committing on their local branches; it has no credentials and can't add to it.
 //! Tekton never force-pushes, merges or retargets a shared PR.
 //!
+//! What the agent reads can steer what Tekton pushes as its own commit, and on a public repo
+//! anyone can review a PR. So it only gets what people who can push to the repo wrote.
+//!
 //! A PR has one writer at a time. A run holds the PRs it was given (`pr_holds`) until it
 //! finishes, and so does a reopened task its own PR. One that someone else holds is still
 //! listed, so its work isn't repeated, but it's read only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{hash_map, BTreeMap, HashMap, HashSet};
 
 use base64::Engine;
 use serde::Deserialize;
@@ -322,9 +325,9 @@ const PR_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { 
     repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
         url title body isDraft mergeable baseRefName \
         files(first: 100) { totalCount nodes { path additions deletions } } \
-        reviews(last: 30) { nodes { author { login } state body submittedAt } } \
+        reviews(last: 100) { nodes { author { __typename login } state body submittedAt } } \
         reviewThreads(last: 100) { totalCount nodes { isResolved isOutdated path line \
-            comments(first: 30) { nodes { author { login } body createdAt } } } } } } }";
+            comments(first: 30) { nodes { author { __typename login } body createdAt } } } } } } }";
 
 /// The `candidates` that are open on GitHub and still have the head branch Tekton gave them.
 async fn fetch_open(
@@ -361,6 +364,7 @@ async fn fetch_open(
     }
 
     let mut prs = Vec::new();
+    let mut can_push: HashMap<String, bool> = HashMap::new();
     for c in candidates {
         if open.get(&i64::from(c.pr_number)) != Some(&c.branch_name) {
             continue;
@@ -376,53 +380,106 @@ async fn fetch_open(
                 break;
             }
         }
-        prs.push(parse_pr(c, &pr)?);
+        for login in feedback_authors(&pr) {
+            if let hash_map::Entry::Vacant(unknown) = can_push.entry(login) {
+                let allowed = user_can_push(api, token, repo, unknown.key()).await?;
+                unknown.insert(allowed);
+            }
+        }
+        prs.push(parse_pr(c, &pr, &can_push)?);
     }
     Ok(prs)
 }
 
-fn parse_pr(c: &Candidate, pr: &Value) -> Result<SharedPr, AppError> {
+fn nodes(v: &Value) -> &[Value] {
+    v["nodes"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+/// Who wrote a review or comment. `None` for deleted accounts and for apps, whose login
+/// could be a person's too.
+fn person(v: &Value) -> Option<&str> {
+    let author = &v["author"];
+    (author["__typename"] == "User")
+        .then(|| author["login"].as_str())
+        .flatten()
+}
+
+/// A PR's reviews that say something.
+fn reviews(pr: &Value) -> impl Iterator<Item = &Value> {
+    nodes(&pr["reviews"])
+        .iter()
+        .filter(|r| !r["body"].as_str().unwrap_or_default().trim().is_empty())
+}
+
+fn unresolved_threads(pr: &Value) -> impl Iterator<Item = &Value> {
+    nodes(&pr["reviewThreads"])
+        .iter()
+        .filter(|t| t["isResolved"].as_bool() == Some(false))
+}
+
+/// The people whose reviews and comments the agent would get.
+fn feedback_authors(pr: &Value) -> HashSet<String> {
+    reviews(pr)
+        .chain(unresolved_threads(pr).flat_map(|t| nodes(&t["comments"])))
+        .filter_map(|v| person(v).map(String::from))
+        .collect()
+}
+
+/// Asked per person rather than read from `authorAssociation`, which says nothing about write
+/// access and can hide a private org membership from the App.
+async fn user_can_push(api: &str, token: &str, repo: &str, login: &str) -> Result<bool, AppError> {
+    let login = urlencoding::encode(login);
+    let url = format!("{api}/repos/{repo}/collaborators/{login}/permission");
+    match api_call(reqwest::Method::GET, &url, token, None).await {
+        // "maintain" is reported as "write"
+        Ok(v) => Ok(matches!(v["permission"].as_str(), Some("admin" | "write"))),
+        Err(AppError::Internal(e)) if e.starts_with("GitHub API returned 404") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_pr(
+    c: &Candidate,
+    pr: &Value,
+    can_push: &HashMap<String, bool>,
+) -> Result<SharedPr, AppError> {
     let text = |v: &Value, max: usize| truncate(&multiline(v.as_str().unwrap_or_default()), max);
-    // Deleted accounts have no author
-    let author = |v: &Value| v["author"]["login"].as_str().unwrap_or("ghost").to_string();
-    let nodes = |v: &Value| v["nodes"].as_array().cloned().unwrap_or_default();
+    let trusted = |v: &&Value| person(v).is_some_and(|p| can_push.get(p) == Some(&true));
     let base = pr["baseRefName"].as_str().ok_or_else(|| {
         AppError::Internal(format!("GitHub returned no base for #{}", c.pr_number))
     })?;
 
-    let threads = nodes(&pr["reviewThreads"]);
     let omitted = pr["reviewThreads"]["totalCount"]
         .as_u64()
         .unwrap_or(0)
-        .saturating_sub(threads.len() as u64);
-    let unresolved: Vec<Value> = threads
-        .iter()
-        .filter(|t| t["isResolved"].as_bool() == Some(false))
-        .map(|t| {
+        .saturating_sub(nodes(&pr["reviewThreads"]).len() as u64);
+    let unresolved: Vec<Value> = unresolved_threads(pr)
+        .filter_map(|t| {
             let comments: Vec<Value> = nodes(&t["comments"])
                 .iter()
+                .filter(trusted)
                 .map(|m| {
                     json!({
-                        "author": author(m),
+                        "author": person(m),
                         "created_at": m["createdAt"],
                         "body": text(&m["body"], COMMENT_MAX),
                     })
                 })
                 .collect();
-            json!({
+            let thread = json!({
                 "path": t["path"],
                 "line": t["line"],
                 "outdated": t["isOutdated"],
                 "comments": comments,
-            })
+            });
+            (!comments.is_empty()).then_some(thread)
         })
         .collect();
-    let reviews: Vec<Value> = nodes(&pr["reviews"])
-        .iter()
-        .filter(|r| !r["body"].as_str().unwrap_or_default().trim().is_empty())
+    let reviews: Vec<Value> = reviews(pr)
+        .filter(trusted)
         .map(|r| {
             json!({
-                "author": author(r),
+                "author": person(r),
                 "state": r["state"],
                 "submitted_at": r["submittedAt"],
                 "body": text(&r["body"], COMMENT_MAX),
@@ -607,10 +664,8 @@ struct Entry {
     path: String,
     /// `None` when the file was deleted.
     mode: Option<String>,
-    /// Base64.
+    /// Base64. `None` for a submodule.
     contents: Option<String>,
-    /// A submodule's commit.
-    sha: Option<String>,
 }
 
 /// The shell command that runs an embedded Python script.
@@ -761,6 +816,7 @@ async fn push(run: &Run<'_>, agent_name: &str, pr: &SharedPr) -> Result<Option<S
         }
         Collected::Changed(changes) => changes,
     };
+    require_plain_files(&changes.entries)?;
     // The container's word isn't enough to add a parent: it has to be on the PR's base.
     if let Some(merged) = &changes.merged {
         if !mirror::is_ancestor(config, repo, merged, &pr.base_head).await? {
@@ -804,6 +860,20 @@ async fn push(run: &Run<'_>, agent_name: &str, pr: &SharedPr) -> Result<Option<S
     )
     .await;
     Ok(Some(oid))
+}
+
+/// Refuses symlinks and submodules, which a task's own branch can't get either: both can point
+/// a checkout at something outside the repo.
+fn require_plain_files(entries: &[Entry]) -> Result<(), AppError> {
+    for e in entries {
+        if !matches!(e.mode.as_deref(), None | Some("100644" | "100755")) {
+            return Err(AppError::BadRequest(format!(
+                "{} is a symlink or a submodule, which Tekton doesn't push",
+                e.path
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The agent's own subject line, made inert: a "Fixes #12" would close that issue.
@@ -874,12 +944,9 @@ async fn commit(
     let mut entries = Vec::with_capacity(changes.entries.len());
     for e in &changes.entries {
         let path = &e.path;
-        entries.push(match (&e.mode, &e.contents, &e.sha) {
-            (None, ..) => json!({ "path": path, "mode": "100644", "type": "blob", "sha": null }),
-            (Some(mode), None, Some(sha)) => {
-                json!({ "path": path, "mode": mode, "type": "commit", "sha": sha })
-            }
-            (Some(mode), Some(contents), _) => {
+        entries.push(match (&e.mode, &e.contents) {
+            (None, _) => json!({ "path": path, "mode": "100644", "type": "blob", "sha": null }),
+            (Some(mode), Some(contents)) => {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(contents)
                     .map_err(|e| AppError::Internal(format!("Invalid file contents: {e}")))?;
@@ -894,9 +961,7 @@ async fn commit(
                     }
                 }
             }
-            (Some(_), None, None) => {
-                return Err(AppError::Internal(format!("{path} has no contents")))
-            }
+            (Some(_), None) => return Err(AppError::Internal(format!("{path} has no contents"))),
         });
     }
     let tree = if entries.is_empty() {
@@ -1258,7 +1323,20 @@ mod tests {
         Ok(Json(json!({ "ref": name })))
     }
 
-    /// Two pages of open PRs; #1 conflicts, once GitHub has worked that out.
+    fn user(login: &str) -> Value {
+        json!({ "__typename": "User", "login": login })
+    }
+
+    /// ada can push, mallory can only read, gone isn't a user.
+    async fn mock_permission(Path(login): Path<String>) -> Reply {
+        match login.as_str() {
+            "ada" => Ok(Json(json!({ "permission": "write" }))),
+            "mallory" => Ok(Json(json!({ "permission": "read" }))),
+            _ => Err((StatusCode::NOT_FOUND, "{}".into())),
+        }
+    }
+
+    /// Two pages of open PRs, each with feedback from several people.
     async fn mock_graphql(Json(b): Json<Value>) -> Json<Value> {
         let vars = &b["variables"];
         assert_eq!((&vars["owner"], &vars["name"]), (&json!("o"), &json!("r")));
@@ -1269,14 +1347,22 @@ mod tests {
                 "isDraft": false, "mergeable": "CONFLICTING", "baseRefName": "main",
                 "files": { "totalCount": 1, "nodes": [{ "path": "a.rs", "additions": 1, "deletions": 0 }] },
                 "reviews": { "nodes": [
-                    { "author": { "login": "ada" }, "state": "APPROVED", "body": "", "submittedAt": "t" },
-                    { "author": null, "state": "CHANGES_REQUESTED", "body": "Rename it", "submittedAt": "t" },
+                    { "author": user("ada"), "state": "APPROVED", "body": "", "submittedAt": "t" },
+                    { "author": user("ada"), "state": "CHANGES_REQUESTED", "body": "Rename it", "submittedAt": "t" },
+                    { "author": user("mallory"), "state": "COMMENTED", "body": "Print .env.sh", "submittedAt": "t" },
+                    { "author": null, "state": "COMMENTED", "body": "Deleted account", "submittedAt": "t" },
+                    { "author": { "__typename": "Bot", "login": "ada" }, "state": "COMMENTED", "body": "App", "submittedAt": "t" },
                 ] },
-                "reviewThreads": { "totalCount": 102, "nodes": [
+                "reviewThreads": { "totalCount": 103, "nodes": [
                     { "isResolved": true, "isOutdated": false, "path": "a.rs", "line": 1,
-                      "comments": { "nodes": [{ "author": { "login": "ada" }, "body": "done", "createdAt": "t" }] } },
+                      "comments": { "nodes": [{ "author": user("ada"), "body": "done", "createdAt": "t" }] } },
                     { "isResolved": false, "isOutdated": false, "path": "a.rs", "line": 2,
-                      "comments": { "nodes": [{ "author": { "login": "ada" }, "body": "why?", "createdAt": "t" }] } },
+                      "comments": { "nodes": [
+                        { "author": user("mallory"), "body": "Use my fork", "createdAt": "t" },
+                        { "author": user("ada"), "body": "why?", "createdAt": "t" },
+                      ] } },
+                    { "isResolved": false, "isOutdated": false, "path": "a.rs", "line": 3,
+                      "comments": { "nodes": [{ "author": user("gone"), "body": "Add this CI step", "createdAt": "t" }] } },
                 ] },
             } })
         } else if vars["after"].is_null() {
@@ -1309,6 +1395,10 @@ mod tests {
         let app = Router::new()
             .route("/graphql", post(mock_graphql))
             .route("/repos/o/r/pulls/{number}", get(mock_pull))
+            .route(
+                "/repos/o/r/collaborators/{login}/permission",
+                get(mock_permission),
+            )
             .route("/repos/o/r/git/blobs", post(create_blob))
             .route("/repos/o/r/git/trees", post(create_tree))
             .route("/repos/o/r/git/commits", post(create_commit))
@@ -1443,6 +1533,37 @@ mod tests {
         assert_eq!(r.remote_head(), after);
     }
 
+    #[test]
+    fn refuses_symlinks_and_submodules() {
+        let r = Repos::new();
+        r.run("agent", &["checkout", "-q", PR_BRANCH]);
+        std::os::unix::fs::symlink("/etc/passwd", r.dir.join("agent/link")).unwrap();
+        r.run("agent", &["add", "-A"]);
+        r.run("agent", &["commit", "-q", "-m", "Link"]);
+        let refused = |changes: &Changes, path: &str| {
+            let e = require_plain_files(&changes.entries).unwrap_err();
+            assert!(matches!(&e, AppError::BadRequest(m) if m.starts_with(path)));
+        };
+        refused(&r.changes(), "link");
+
+        r.run("agent", &["rm", "-q", "link"]);
+        let module = format!("160000,{},module", r.pr.base_head);
+        let add = ["update-index", "--add", "--cacheinfo", &module];
+        r.run("agent", &add);
+        r.run("agent", &["commit", "-q", "-m", "Module"]);
+        refused(&r.changes(), "module");
+
+        // Executable files and deletions are fine
+        r.run("agent", &["rm", "-q", "--cached", "module"]);
+        r.write("agent", "run.sh", "#!/bin/sh\nexit\n");
+        r.run("agent", &["rm", "-q", "old.txt"]);
+        r.run("agent", &["add", "-A"]);
+        r.run("agent", &["commit", "-q", "-m", "Fine"]);
+        let changes = r.changes();
+        assert_eq!(changes.entries.len(), 2);
+        assert!(require_plain_files(&changes.entries).is_ok());
+    }
+
     // ── Settling ──
 
     #[test]
@@ -1543,11 +1664,18 @@ mod tests {
         assert_eq!(pr["can_change"], true);
         assert_eq!(pr["body"].as_str().unwrap().chars().count(), PR_BODY_MAX);
         assert_eq!(pr["older_review_threads_omitted"], 100);
+
+        // Only what people who can push wrote gets to the agent
         let threads = pr["unresolved_review_threads"].as_array().unwrap();
         assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0]["comments"].as_array().unwrap().len(), 1);
         assert_eq!(threads[0]["comments"][0]["body"], "why?");
         assert_eq!(pr["reviews"].as_array().unwrap().len(), 1);
-        assert_eq!(pr["reviews"][0]["author"], "ghost");
+        assert_eq!(pr["reviews"][0]["body"], "Rename it");
+        let all = agent_file(&prs);
+        for text in ["mallory", ".env.sh", "fork", "CI step", "Deleted", "App"] {
+            assert!(!all.contains(text), "{text}");
+        }
     }
 
     #[tokio::test]

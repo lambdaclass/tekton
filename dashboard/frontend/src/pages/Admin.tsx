@@ -3053,8 +3053,8 @@ function CronJobDialog({
             </div>
             <p className="text-xs text-muted-foreground">
               Each run gets the open PRs that Tekton opened for this job's earlier runs, with their reviews and
-              conflicts, and can push commits to them instead of opening a new one. Anyone who can comment on
-              those PRs can influence what the agent does.
+              conflicts, and can push commits to them instead of opening a new one. Reviews and comments from people
+              who can't push to the repo are left out.
             </p>
           </div>
           <DialogFooter>

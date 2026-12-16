@@ -453,7 +453,7 @@ pub async fn agent_write_file(name: &str, path: &str, contents: &[u8]) -> Result
             "-o",
             "UserKnownHostsFile=/dev/null",
             &format!("agent@{ip}"),
-            &format!("cat > '{path}'"),
+            &format!("cat > {}", crate::tasks::shq(path)),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

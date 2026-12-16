@@ -67,9 +67,7 @@ for meta, path in zip(fields[0::2], fields[1::2]):
     entry = {"path": path.decode(), "mode": mode}
     if status == "D":
         entry["mode"] = None
-    elif mode == "160000":
-        entry["sha"] = sha
-    else:
+    elif mode != "160000":  # a submodule has no contents here
         entry["contents"] = base64.b64encode(git("cat-file", "blob", sha)).decode()
     entries.append(entry)
 
