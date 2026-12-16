@@ -48,6 +48,7 @@ fn audit_details(job: &CronJob) -> serde_json::Value {
         "target_base_branch": &job.target_base_branch,
         "run_as_user": &job.run_as_user,
         "agent_source_id": job.agent_source_id,
+        "shared_prs": job.shared_prs,
     })
 }
 
@@ -67,6 +68,7 @@ fn changed_fields(before: &CronJob, after: &CronJob) -> Vec<&'static str> {
             "agent_source_id",
             before.agent_source_id != after.agent_source_id,
         ),
+        ("shared_prs", before.shared_prs != after.shared_prs),
     ]
     .into_iter()
     .filter_map(|(field, changed)| changed.then_some(field))
@@ -107,8 +109,8 @@ pub async fn create_job(
     let job = sqlx::query_as::<_, CronJob>(&format!(
         "INSERT INTO cron_jobs AS j \
          (name, schedule, prompt, target_repo, target_base_branch, run_as_user, \
-          agent_source_id, next_run_at, created_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9) \
+          agent_source_id, next_run_at, created_by, shared_prs) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9, $10) \
          RETURNING {JOB_COLUMNS}"
     ))
     .bind(req.name.trim())
@@ -120,6 +122,7 @@ pub async fn create_job(
     .bind(req.agent_source_id)
     .bind(sql_time(next_run_at))
     .bind(&admin.0.sub)
+    .bind(req.shared_prs)
     .fetch_one(&state.db)
     .await?;
 
@@ -149,7 +152,7 @@ pub async fn update_job(
     let job = sqlx::query_as::<_, CronJob>(&format!(
         "UPDATE cron_jobs j SET \
          name = $2, schedule = $3, prompt = $4, target_repo = $5, target_base_branch = $6, \
-         run_as_user = $7, agent_source_id = $8, \
+         run_as_user = $7, agent_source_id = $8, shared_prs = $10, \
          next_run_at = CASE WHEN enabled THEN $9::timestamptz END, updated_at = NOW() \
          WHERE id = $1 RETURNING {JOB_COLUMNS}"
     ))
@@ -162,6 +165,7 @@ pub async fn update_job(
     .bind(&req.run_as_user)
     .bind(req.agent_source_id)
     .bind(sql_time(next_run_at))
+    .bind(req.shared_prs)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Cron job not found".into()))?;

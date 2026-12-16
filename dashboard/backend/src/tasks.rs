@@ -20,6 +20,7 @@ use crate::policies;
 use crate::runtime::{self, AgentRuntime};
 use crate::secrets;
 use crate::settings;
+use crate::shared_prs;
 use crate::shell;
 
 /// Delegate to auth module's check_repo_permission.
@@ -90,7 +91,7 @@ async fn get_git_identity(db: &PgPool, github_login: &str) -> Result<GitIdentity
 /// Runs `op` with a GitHub App token for `repo`. Tokens are cached, and a cached one can stop
 /// working before it expires (the installation was suspended, or its access changed), so if
 /// GitHub rejects it, `op` runs once more with a new one.
-async fn with_app_token<T, Fut>(
+pub(crate) async fn with_app_token<T, Fut>(
     config: &Config,
     repo: &str,
     access: Access,
@@ -898,6 +899,26 @@ async fn run_task_pipeline(
         );
     }
 
+    // A cron run whose job shares its PRs gets the open ones from its earlier runs. Before the
+    // container: without this list the run must not start.
+    let protected = policy
+        .as_ref()
+        .map(|p| p.protected_branches.as_slice())
+        .unwrap_or_default();
+    let mut shared = shared_prs::load(config, db, task_id, repo, protected).await?;
+    if let Some(prs) = &shared {
+        log_and_send(
+            db,
+            task_id,
+            &tx,
+            &format!(
+                "[STEP] {} open pull request(s) from this job's earlier runs, {} to change if needed",
+                prs.len(),
+                shared_prs::writable(prs).count()
+            ),
+        );
+    }
+
     // Record pipeline start time for compute_seconds tracking
     let pipeline_start = std::time::Instant::now();
 
@@ -930,9 +951,14 @@ async fn run_task_pipeline(
         &format!("[STEP] Cloning {repo} and creating branch {branch_name}..."),
     );
 
-    let base_sha = seed_agent_repo(ctx, &agent_name, &[base_branch], &tx)
-        .await?
-        .remove(0);
+    let branches = shared_prs::branches(base_branch, shared.as_deref().unwrap_or_default());
+    let branch_refs: Vec<&str> = branches.iter().map(String::as_str).collect();
+    let heads = seed_agent_repo(ctx, &agent_name, &branch_refs, &tx).await?;
+    if let Some(prs) = shared.as_mut().filter(|prs| !prs.is_empty()) {
+        shared_prs::set_heads(prs, &branches, &heads);
+        shared_prs::install(&agent_name, prs).await?;
+    }
+    let base_sha = &heads[0];
     let checkout_cmd = format!(
         "cd /home/agent/repo && git checkout -q --no-track -b {} {}",
         shq(&branch_name),
@@ -943,7 +969,7 @@ async fn run_task_pipeline(
 
     // Step 2a: Push the empty branch to GitHub, then start the preview on it.
     // The branch has the same commit as base_branch — no code changes yet.
-    let (branch, sha) = (&branch_name, &base_sha);
+    let (branch, sha) = (&branch_name, base_sha);
     with_app_token(config, repo, Access::PUSH, |token| async move {
         create_github_branch(&token, repo, branch, sha).await
     })
@@ -1009,6 +1035,13 @@ async fn run_task_pipeline(
     // Step 3: Copy images and run Claude (streaming)
     let mut effective_prompt =
         augment_prompt_with_images(config, &agent_name, image_url_json, prompt, &tx).await?;
+    let mut system_prompt = AGENT_SYSTEM_PROMPT;
+    if let Some(prs) = &shared {
+        effective_prompt.push_str(&shared_prs::prompt_section(prs, &branch_name));
+        if shared_prs::writable(prs).next().is_some() {
+            system_prompt = shared_prs::SYSTEM_PROMPT;
+        }
+    }
 
     // Inject policy constraints into the prompt so Claude knows its boundaries
     if let Some(ref pol) = policy {
@@ -1070,6 +1103,7 @@ async fn run_task_pipeline(
         &ai,
         &agent_name,
         &effective_prompt,
+        system_prompt,
         tx.clone(),
         policy.as_ref(),
     )
@@ -1129,6 +1163,24 @@ async fn run_task_pipeline(
         }
     }
 
+    // Step 3a: Push what the agent committed on shared PRs' branches. This also puts its repo
+    // back on the task's own branch, which the steps below deliver.
+    let updated_prs = match &shared {
+        Some(prs) => {
+            update_task_status(db, task_id, "pushing", None).await?;
+            let run = shared_prs::Run {
+                config,
+                db,
+                task_id,
+                repo,
+                acting_user: created_by,
+                tx: &tx,
+            };
+            shared_prs::deliver(&run, &agent_name, &branch_name, prs).await?
+        }
+        None => Vec::new(),
+    };
+
     // Step 3b: Commit any changes (if Claude asked a question and made none, that's fine —
     // the user will see the question in chat and respond via the follow-up loop)
     let _ = commit_changes_in_agent(&agent_name, prompt, tx.clone()).await?;
@@ -1148,7 +1200,8 @@ async fn run_task_pipeline(
     if outcome == PushOutcome::Pushed {
         save_system_message(db, task_id, "Changes pushed and preview updated ✓").await?;
     }
-    let turn_action = after_intake_turn(ctx, &agent_name, outcome, created_by, &tx).await;
+    let turn_action =
+        after_intake_turn(ctx, &agent_name, outcome, &updated_prs, created_by, &tx).await;
 
     // Step 4: Follow-up loop. A cron job's run ends with its turn instead, once its PR is
     // open, so the job's next tick can start a run (cron.rs).
@@ -1415,10 +1468,21 @@ async fn run_claude_streaming(
     ai: &settings::UserAiConfig,
     agent_name: &str,
     prompt: &str,
+    system_prompt: &str,
     tx: broadcast::Sender<String>,
     policy: Option<&crate::models::RepoPolicy>,
 ) -> Result<shell::ClaudeStreamResult, AppError> {
-    run_agent(runtime, ai, agent_name, prompt, false, tx, policy).await
+    run_agent(
+        runtime,
+        ai,
+        agent_name,
+        prompt,
+        system_prompt,
+        false,
+        tx,
+        policy,
+    )
+    .await
 }
 
 /// Run the agent with its continue flag to maintain conversation context for follow-ups.
@@ -1430,14 +1494,26 @@ async fn run_claude_continue(
     tx: broadcast::Sender<String>,
     policy: Option<&crate::models::RepoPolicy>,
 ) -> Result<shell::ClaudeStreamResult, AppError> {
-    run_agent(runtime, ai, agent_name, prompt, true, tx, policy).await
+    run_agent(
+        runtime,
+        ai,
+        agent_name,
+        prompt,
+        AGENT_SYSTEM_PROMPT,
+        true,
+        tx,
+        policy,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_agent(
     runtime: AgentRuntime,
     ai: &settings::UserAiConfig,
     agent_name: &str,
     prompt: &str,
+    system_prompt: &str,
     resume: bool,
     tx: broadcast::Sender<String>,
     policy: Option<&crate::models::RepoPolicy>,
@@ -1459,7 +1535,7 @@ async fn run_agent(
         ai,
         &claude_auth_env(ai),
         &build_disallowed_tools_flag(policy),
-        AGENT_SYSTEM_PROMPT,
+        system_prompt,
         prompt,
         resume,
     );
@@ -1484,7 +1560,7 @@ const REPORT_DIFF_STAT_LINES: usize = 60;
 
 /// The decrypted values of the repo's secrets. The agent and its reporter see them in
 /// `.env.sh`, so they are redacted from anything Tekton posts from either.
-async fn repo_secret_values(
+pub(crate) async fn repo_secret_values(
     db: &PgPool,
     config: &Config,
     repo: &str,
@@ -1505,6 +1581,7 @@ async fn run_agent_report(
     ai: &settings::UserAiConfig,
     agent_name: &str,
     base_branch: &str,
+    updated_prs: &[i32],
     repo_secrets: &[String],
 ) -> agent_report::ReportRun {
     // Context for the report only: it comes from the agent's container, so nothing is
@@ -1534,7 +1611,7 @@ async fn run_agent_report(
          --output-format json --json-schema {} -p {} < /dev/null",
         claude_auth_env(ai),
         shq(&agent_report::schema()),
-        shq(&agent_report::prompt(&diff_stat)),
+        shq(&agent_report::prompt(&diff_stat, updated_prs)),
     );
     match shell::agent_exec_output(agent_name, &cmd, REPORT_TIMEOUT).await {
         Ok(out) if !out.stdout.is_empty() => {
@@ -1575,7 +1652,11 @@ async fn save_claude_response_as_message(
 }
 
 /// Save a system/status message to the chat so it appears inline in the UI.
-async fn save_system_message(db: &PgPool, task_id: &str, content: &str) -> Result<(), AppError> {
+pub(crate) async fn save_system_message(
+    db: &PgPool,
+    task_id: &str,
+    content: &str,
+) -> Result<(), AppError> {
     sqlx::query("INSERT INTO task_messages (task_id, sender, content) VALUES ($1, 'system', $2)")
         .bind(task_id)
         .bind(content)
@@ -1986,6 +2067,7 @@ async fn follow_up_loop(
                     &ai,
                     agent_name,
                     &context_prompt,
+                    AGENT_SYSTEM_PROMPT,
                     tx.clone(),
                     policy.as_ref(),
                 )
@@ -2014,7 +2096,7 @@ async fn follow_up_loop(
         if outcome == PushOutcome::Pushed {
             save_system_message(db, task_id, "Changes pushed and preview updated ✓").await?;
         }
-        let _ = after_intake_turn(ctx, agent_name, outcome, created_by, tx).await;
+        let _ = after_intake_turn(ctx, agent_name, outcome, &[], created_by, tx).await;
 
         update_task_status(db, task_id, "awaiting_followup", None).await?;
         let _ = tx.send("[STATUS] Waiting for more follow-up messages...".to_string());
@@ -2075,7 +2157,7 @@ async fn collect_file_changes(agent_name: &str, base_ref: &str) -> Result<FileCh
 /// Send an HTTP request with retries and exponential backoff.
 /// Retries on network errors and 5xx server errors up to `max_retries` times.
 /// Returns the response on success or the last error after all retries are exhausted.
-async fn send_with_retries(
+pub(crate) async fn send_with_retries(
     max_retries: u32,
     operation: &str,
     build_request: impl Fn() -> reqwest::RequestBuilder,
@@ -2356,7 +2438,7 @@ async fn is_cron_run(db: &PgPool, task_id: &str) -> Result<bool, AppError> {
 }
 
 /// Single-quotes `s` for a shell command run in the agent.
-fn shq(s: &str) -> String {
+pub(crate) fn shq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -3018,7 +3100,7 @@ pub fn scrub_secrets(msg: &str, repo_secrets: &[(String, String)]) -> String {
     result
 }
 
-fn log_and_send(db: &PgPool, task_id: &str, tx: &broadcast::Sender<String>, msg: &str) {
+pub(crate) fn log_and_send(db: &PgPool, task_id: &str, tx: &broadcast::Sender<String>, msg: &str) {
     let _ = tx.send(msg.to_string());
     // Fire-and-forget DB persist
     let db = db.clone();
@@ -3147,6 +3229,11 @@ pub async fn reopen_task(
         )));
     }
 
+    // A cron job's run may be working on this task's PR. Checked again when taking hold of it.
+    if let Some(number) = task.pr_number {
+        shared_prs::require_free(&state.db, &id, &task.repo, number).await?;
+    }
+
     let branch_name = task
         .branch_name
         .as_deref()
@@ -3159,8 +3246,9 @@ pub async fn reopen_task(
     // Get the reopening user's git identity
     let git_id = get_git_identity(&state.db, &user.0.sub).await?;
 
-    // Reset status and error
-    update_task_status(&state.db, &id, "creating_agent", None).await?;
+    // Reset status and error, and keep cron runs off the task's PR
+    shared_prs::reopen(&state.db, &id, &task.repo, task.pr_number).await?;
+    record_state_transition(&state.db, &id, Some(&task.status), "creating_agent").await;
 
     // Audit: task.reopened
     crate::audit::log_event(
@@ -4415,6 +4503,7 @@ async fn after_intake_turn(
     ctx: &PipelineCtx<'_>,
     agent_name: &str,
     outcome: PushOutcome,
+    updated_prs: &[i32],
     acting_user: &str,
     tx: &broadcast::Sender<String>,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -4452,7 +4541,14 @@ async fn after_intake_turn(
                 repo_secret_values(db, config, &task.repo).await,
             ) {
                 (Ok(ai), Ok(repo_secrets)) => {
-                    run_agent_report(&ai, agent_name, &task.base_branch, &repo_secrets).await
+                    run_agent_report(
+                        &ai,
+                        agent_name,
+                        &task.base_branch,
+                        updated_prs,
+                        &repo_secrets,
+                    )
+                    .await
                 }
                 // Without the secrets nothing from the report can be published safely.
                 (Err(e), _) | (_, Err(e)) => {

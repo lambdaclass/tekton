@@ -680,6 +680,8 @@ export interface CronJob {
   target_base_branch: string;
   run_as_user: string;
   agent_source_id: number | null;
+  /** Whether its runs may read and push to the open PRs of its earlier runs */
+  shared_prs: boolean;
   /** ISO time in UTC; null while disabled */
   next_run_at: string | null;
   /** The run still going: ticks are skipped until it finishes */
@@ -697,6 +699,7 @@ export interface CronJobInput {
   target_base_branch: string;
   run_as_user: string;
   agent_source_id: number | null;
+  shared_prs: boolean;
 }
 
 export interface CronJobRun {

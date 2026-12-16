@@ -206,6 +206,42 @@ fn is_missing_ref(stderr: &str) -> bool {
     stderr.contains("couldn't find remote ref")
 }
 
+/// Fails unless `oid` is a full commit id, so it can go on a git command line.
+fn validate_commit(oid: &str) -> Result<(), AppError> {
+    if oid.len() >= 40 && oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    Err(AppError::Internal(format!("Invalid commit id '{oid}'")))
+}
+
+/// The tree of a commit that is in the repo's mirror.
+pub async fn tree_of(config: &Config, repo: &str, commit: &str) -> Result<String, AppError> {
+    validate_commit(commit)?;
+    let path = mirror_path(config, repo)?.to_string_lossy().to_string();
+    let rev = format!("{commit}^{{tree}}");
+    let tree = git(&["-C", &path, "rev-parse", "--verify", &rev], &[]).await?;
+    Ok(tree.trim().to_string())
+}
+
+/// Whether `ancestor` is in `commit`'s history. Both must be in the repo's mirror.
+pub async fn is_ancestor(
+    config: &Config,
+    repo: &str,
+    ancestor: &str,
+    commit: &str,
+) -> Result<bool, AppError> {
+    validate_commit(ancestor)?;
+    validate_commit(commit)?;
+    let path = mirror_path(config, repo)?.to_string_lossy().to_string();
+    let args = ["-C", &path, "merge-base", "--is-ancestor", ancestor, commit];
+    let output = git_output(&args, &[]).await?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_failed(&args, &output)),
+    }
+}
+
 /// Pushes each `(branch, commit)` from the mirror into the agent's repo as
 /// `refs/remotes/origin/<branch>`, the refs a normal fetch from `origin` would have written.
 /// Commits rather than branch names, so a later fetch into the shared mirror can't change
@@ -218,9 +254,7 @@ async fn push_to_agent(
 ) -> Result<(), AppError> {
     for (b, oid) in heads {
         validate_branch(b)?;
-        if oid.len() < 40 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(AppError::Internal(format!("Invalid commit id '{oid}'")));
-        }
+        validate_commit(oid)?;
     }
     let path = mirror_path(config, repo)?;
     let path_str = path.to_string_lossy().to_string();

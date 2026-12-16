@@ -441,6 +441,42 @@ pub async fn scp_to_agent(name: &str, local_path: &str, remote_path: &str) -> Re
     Ok(())
 }
 
+/// Write `contents` to `path` in an agent container, through stdin: a command line has a
+/// size limit, and would show up in the log.
+pub async fn agent_write_file(name: &str, path: &str, contents: &[u8]) -> Result<(), AppError> {
+    let ip = agent_ip(name)?;
+    let failed = |e: String| AppError::Internal(format!("Failed to write {path} in {name}: {e}"));
+    let mut child = Command::new("ssh")
+        .args([
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            &format!("agent@{ip}"),
+            &format!("cat > '{path}'"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| failed(e.to_string()))?;
+    let written = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(contents).await,
+        None => Ok(()),
+    };
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    if !output.status.success() {
+        return Err(failed(
+            String::from_utf8_lossy(&output.stderr).trim().into(),
+        ));
+    }
+    written.map_err(|e| failed(e.to_string()))
+}
+
 /// Run a command inside an agent container via SSH and capture stdout.
 pub async fn agent_exec_capture(name: &str, cmd_line: &str) -> Result<String, AppError> {
     let ip = agent_ip(name)?;

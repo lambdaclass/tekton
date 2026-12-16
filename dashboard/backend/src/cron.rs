@@ -7,6 +7,9 @@
 //! A run is one agent turn. Like an intake task, the agent's report (#208) opens the PR, then
 //! the container goes away and the task completes, which frees the job for its next tick. A
 //! person can Reopen a run to keep working on it; the job's ticks are skipped meanwhile.
+//!
+//! A job with `shared_prs` also gives each run the open PRs of its earlier runs, to read and
+//! push to (shared_prs.rs).
 
 use std::sync::Arc;
 
@@ -32,7 +35,7 @@ const TICK_SECS: u64 = 30;
 
 /// Columns for a [`CronJob`]; the job's table is aliased `j`.
 pub const JOB_COLUMNS: &str = "j.id, j.name, j.enabled, j.schedule, j.prompt, j.target_repo, \
-     j.target_base_branch, j.run_as_user, j.agent_source_id, \
+     j.target_base_branch, j.run_as_user, j.agent_source_id, j.shared_prs, \
      TO_CHAR(j.next_run_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS next_run_at, \
      (SELECT t.id FROM tasks t WHERE t.cron_job_id = j.id \
       AND t.status NOT IN ('completed', 'failed') LIMIT 1) AS active_task_id, \

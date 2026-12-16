@@ -591,6 +591,7 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
     target_base_branch TEXT NOT NULL DEFAULT 'main',
     run_as_user TEXT NOT NULL,
     agent_source_id BIGINT,
+    shared_prs BOOLEAN NOT NULL DEFAULT false,
     next_run_at TIMESTAMPTZ,
     created_by TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -627,3 +628,18 @@ INSERT INTO tasks (id, prompt, repo, base_branch, branch_name, status, created_b
 VALUES
     ('task-cron-running', 'Fix merge conflicts on open PRs', 'testorg/testrepo', 'main', 'fix-conflicts-cronrn', 'running_claude', 'testadmin', 'fix-merge-conflicts', 'cron',
      (SELECT id FROM cron_jobs WHERE name = 'Nightly conflicts'), NOW() - INTERVAL '20 days', NOW() - INTERVAL '20 days');
+
+-- A finished task whose PR that run is working on, so it can't be reopened. Its own job was
+-- deleted, or the job's running task would already be the reason.
+CREATE TABLE IF NOT EXISTS pr_holds (
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    held_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (repo, pr_number)
+);
+INSERT INTO tasks (id, prompt, repo, base_branch, branch_name, status, created_by, name, source_type, pr_url, pr_number, created_at, updated_at)
+VALUES
+    ('task-cron-held', 'Bump dependencies', 'testorg/testrepo', 'main', 'bump-deps-cronhe', 'completed', 'testadmin', 'bump-dependencies', 'cron',
+     'https://github.com/testorg/testrepo/pull/77', 77, NOW() - INTERVAL '21 days', NOW() - INTERVAL '21 days');
+INSERT INTO pr_holds (repo, pr_number, task_id) VALUES ('testorg/testrepo', 77, 'task-cron-running');

@@ -2940,6 +2940,7 @@ interface CronFormState {
   target_base_branch: string;
   run_as_user: string;
   agent_source_id: string;
+  shared_prs: boolean;
 }
 
 const INITIAL_CRON_FORM: CronFormState = {
@@ -2950,6 +2951,7 @@ const INITIAL_CRON_FORM: CronFormState = {
   target_base_branch: 'main',
   run_as_user: '',
   agent_source_id: '',
+  shared_prs: false,
 };
 
 function cronFormToInput(form: CronFormState): CronJobInput {
@@ -2961,6 +2963,7 @@ function cronFormToInput(form: CronFormState): CronJobInput {
     target_base_branch: form.target_base_branch.trim() || 'main',
     run_as_user: form.run_as_user.trim(),
     agent_source_id: form.agent_source_id ? Number(form.agent_source_id) : null,
+    shared_prs: form.shared_prs,
   };
 }
 
@@ -2983,7 +2986,7 @@ function CronJobDialog({
 }) {
   const isCreate = mode === 'create';
   const { data: agentSources } = useQuery({ queryKey: ['agent-sources'], queryFn: listAgentSources, enabled: open });
-  const field = (key: keyof CronFormState) => ({
+  const field = (key: Exclude<keyof CronFormState, 'shared_prs'>) => ({
     value: form[key],
     onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
       setForm((s) => ({ ...s, [key]: e.target.value })),
@@ -3036,6 +3039,23 @@ function CronJobDialog({
                 <option key={a.id} value={String(a.id)}>{a.name}</option>
               ))}
             </select>
+          </div>
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <input
+                id="cron-shared-prs"
+                type="checkbox"
+                className="size-4 accent-primary"
+                checked={form.shared_prs}
+                onChange={(e) => setForm((s) => ({ ...s, shared_prs: e.target.checked }))}
+              />
+              <Label htmlFor="cron-shared-prs">Let runs update this job's open PRs</Label>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Each run gets the open PRs that Tekton opened for this job's earlier runs, with their reviews and
+              conflicts, and can push commits to them instead of opening a new one. Anyone who can comment on
+              those PRs can influence what the agent does.
+            </p>
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
@@ -3123,6 +3143,7 @@ function CronJobsSection({ queryClient }: { queryClient: ReturnType<typeof useQu
       target_base_branch: j.target_base_branch,
       run_as_user: j.run_as_user,
       agent_source_id: j.agent_source_id === null ? '' : String(j.agent_source_id),
+      shared_prs: j.shared_prs,
     });
   };
 
@@ -3164,6 +3185,11 @@ function CronJobsSection({ queryClient }: { queryClient: ReturnType<typeof useQu
                   <tr key={j.id} className="border-b border-border/50 hover:bg-secondary/40 transition-colors duration-100">
                     <td className="py-2 pr-4 font-mono">
                       {j.name}
+                      {j.shared_prs && (
+                        <Badge variant="outline" className="ml-2 font-sans" title="Runs can update this job's open PRs">
+                          Updates PRs
+                        </Badge>
+                      )}
                       {runNotice?.jobId === j.id && (
                         <p className={`text-xs font-sans ${runNotice.error ? 'text-destructive' : 'text-muted-foreground'}`}>
                           {runNotice.text}
